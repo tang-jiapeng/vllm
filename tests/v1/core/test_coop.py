@@ -12,9 +12,18 @@ from vllm.config import (
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
 )
 from vllm.v1.coop.config import CoopConfig, SlotSpec
 from vllm.v1.coop.slot import RequestRegistry
+from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
+from vllm.v1.worker.workspace import (
+    WorkspaceManager,
+    current_workspace_manager,
+    init_workspace_manager,
+    reset_workspace_manager,
+)
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -166,3 +175,38 @@ def test_request_ids_are_isolated_across_slots_and_reuse():
     assert requests.remove(first.internal_request_id) is None
     assert requests.get(replacement.internal_request_id) == replacement
     assert requests.get(sibling.internal_request_id) == sibling
+
+
+def test_slot_context_restores_configuration_and_lane_after_exception(make_config):
+    first = SlotSpec("a", make_config())
+    second = SlotSpec("b", make_config())
+    workspace = WorkspaceManager(torch.device("cpu"), num_ubatches=1, num_lanes=2)
+    previous = get_current_vllm_config_or_none()
+
+    with use_slot_context(first, 0):
+        first_buffer = workspace.get_persistent("scratch", (4,), torch.int32)
+        with (
+            pytest.raises(ValueError, match="slot failure"),
+            use_slot_context(second, 1),
+        ):
+            assert get_current_vllm_config() is second.vllm_config
+            second_buffer = workspace.get_persistent("scratch", (4,), torch.int32)
+            assert second_buffer.data_ptr() != first_buffer.data_ptr()
+            raise ValueError("slot failure")
+
+        assert get_current_vllm_config() is first.vllm_config
+        assert workspace.get_persistent("scratch", (4,), torch.int32) is first_buffer
+    assert get_current_vllm_config_or_none() is previous
+
+
+def test_coop_worker_preserves_an_existing_workspace(make_config, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    config = CoopConfig((SlotSpec("a", make_config()),), 8 << 30)
+    init_workspace_manager(torch.device("cpu"))
+    workspace = current_workspace_manager()
+    try:
+        with pytest.raises(RuntimeError, match="uninitialized process runtime"):
+            CoopMultiModelWorker(config)
+        assert current_workspace_manager() is workspace
+    finally:
+        reset_workspace_manager()
