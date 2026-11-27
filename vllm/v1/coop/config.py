@@ -136,6 +136,11 @@ def _unsupported_configuration(cfg: VllmConfig) -> str | None:
         or scheduler.prefill_schedule_interval != 1
     ):
         return "Coop requires the native synchronous scheduler and prefill interval 1"
+    if (
+        scheduler.max_num_scheduled_tokens is not None
+        and scheduler.max_num_scheduled_tokens > scheduler.max_num_batched_tokens
+    ):
+        return "max_num_scheduled_tokens must not exceed max_num_batched_tokens"
     if cache.enable_prefix_caching or cache.enable_extensible_kv_cache:
         return "Coop requires static KV caches with prefix caching disabled"
     if (

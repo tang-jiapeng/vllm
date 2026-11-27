@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from threading import Lock, get_ident
 from traceback import clear_frames
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -28,12 +29,16 @@ from vllm.v1.coop.kv_cache import (
     validate_shared_mamba_ssu,
 )
 from vllm.v1.coop.slot import WorkerModelSlot
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.workspace import (
     init_workspace_manager,
     is_workspace_manager_initialized,
     reset_workspace_manager,
     use_workspace_lane,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
 
 logger = init_logger(__name__)
 _runtime_lock = Lock()
@@ -67,6 +72,7 @@ class CoopMultiModelWorker:
             ):
                 raise RuntimeError("Coop requires an uninitialized process runtime")
             self._init_runtime(config)
+            self._compute_stream = torch.accelerator.current_stream(self.device)
             self._load_slots(config)
             self._initialize_kv_caches(config)
         except BaseException as error:
@@ -252,6 +258,20 @@ class CoopMultiModelWorker:
                 f"the soft limit of {limit} bytes"
             )
 
+    def run_slot_step(
+        self, model_id: str, scheduler_output: "SchedulerOutput"
+    ) -> ModelRunnerOutput:
+        """Execute an already scheduled step in the active slot context."""
+        runner = self.slots[model_id].model_runner
+        with self._compute_stream:
+            output = runner.execute_model(scheduler_output)
+            if output is None:
+                output = runner.sample_tokens(None)
+            if isinstance(output, AsyncModelRunnerOutput):
+                output = output.get_output()
+        assert isinstance(output, ModelRunnerOutput)
+        return output
+
     def close(self) -> None:
         """Release the runners and shared runtime after all slot work stops."""
         if get_ident() != self._owner_thread:
@@ -275,7 +295,10 @@ def _warmup_slot(slot: WorkerModelSlot) -> None:
 def _shutdown_slot(slot: WorkerModelSlot) -> None:
     from vllm.model_executor.model_loader.base_loader import unbind_model_loader
 
-    with use_slot_context(slot.spec, slot.lane_id):
-        runner = slot.model_runner
+    runner = slot.model_runner
+    with (
+        torch.accelerator.device_index(runner.device.index),
+        use_slot_context(slot.spec, slot.lane_id),
+    ):
         unbind_model_loader(getattr(runner, "model", None))
         runner.shutdown()

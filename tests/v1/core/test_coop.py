@@ -56,7 +56,9 @@ def make_config(tmp_path, monkeypatch):
         max_position_embeddings=64,
     ).save_pretrained(tmp_path)
 
-    def make(dtype="float16", *, cache_config=None, gpu_ids=None):
+    def make(
+        dtype="float16", *, cache_config=None, gpu_ids=None, scheduler_config=None
+    ):
         native = VllmConfig(
             model_config=ModelConfig(
                 model=str(tmp_path),
@@ -70,7 +72,8 @@ def make_config(tmp_path, monkeypatch):
             or CacheConfig(
                 enable_prefix_caching=False, enable_extensible_kv_cache=False
             ),
-            scheduler_config=SchedulerConfig.default_factory(
+            scheduler_config=scheduler_config
+            or SchedulerConfig.default_factory(
                 max_model_len=64, async_scheduling=False
             ),
         )
@@ -79,6 +82,23 @@ def make_config(tmp_path, monkeypatch):
         return native
 
     return make
+
+
+def test_coop_rejects_a_scheduled_token_limit_above_runner_capacity(make_config):
+    scheduler = SchedulerConfig.default_factory(
+        max_model_len=64,
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        max_num_scheduled_tokens=65,
+        async_scheduling=False,
+    )
+    native = make_config(scheduler_config=scheduler)
+
+    with pytest.raises(
+        ValueError,
+        match="max_num_scheduled_tokens must not exceed max_num_batched_tokens",
+    ):
+        CoopConfig((SlotSpec("a", native),), 8 << 30)
 
 
 def test_coop_accepts_heterogeneous_slots_with_a_shared_budget(make_config):

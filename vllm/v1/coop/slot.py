@@ -74,3 +74,7 @@ class RequestRegistry:
                 (handle.model_id, handle.slot_generation, handle.external_request_id)
             )
         return handle
+
+    def clear(self) -> None:
+        self._requests.clear()
+        self._active_keys.clear()
