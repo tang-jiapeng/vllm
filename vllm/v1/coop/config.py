@@ -128,7 +128,7 @@ def _unsupported_configuration(cfg: VllmConfig) -> str | None:
         or compilation.cudagraph_mode != CUDAGraphMode.NONE
     ):
         return "Coop requires enforce_eager with compilation and CUDA Graphs disabled"
-    if model.max_model_len <= 0:
+    if model.max_model_len <= 0 or model.original_max_model_len == -1:
         return "Coop requires a fixed positive max_model_len"
     if (
         scheduler.async_scheduling is not False

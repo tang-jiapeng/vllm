@@ -514,7 +514,10 @@ def initialize_mamba_ssu_backend(
         raise ValueError(f"ReplaySSM does not support mamba backend {backend.value!r}")
 
     backend_cls = _BACKEND_REGISTRY[backend]
-    if not isinstance(_mamba_ssu_backend, backend_cls):
+    if (
+        not isinstance(_mamba_ssu_backend, backend_cls)
+        or _mamba_ssu_backend._mamba_config != mamba_config
+    ):
         _mamba_ssu_backend = backend_cls(mamba_config)
         logger.info("Using %s Mamba SSU backend.", _mamba_ssu_backend.name)
 

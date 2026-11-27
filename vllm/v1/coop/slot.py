@@ -14,12 +14,13 @@ if TYPE_CHECKING:
 
 @dataclass
 class WorkerModelSlot:
-    """Worker-owned runner, workspace lane, and physical cache configuration."""
+    """Worker-owned runner, workspace lane, and planned cache configurations."""
 
     spec: "SlotSpec"
     lane_id: int
     model_runner: "GPUModelRunner"
     kv_cache_config: "KVCacheConfig | None" = None
+    scheduler_kv_cache_config: "KVCacheConfig | None" = None
 
 
 @dataclass

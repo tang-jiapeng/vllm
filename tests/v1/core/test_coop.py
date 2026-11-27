@@ -5,9 +5,11 @@ import pytest
 import torch
 from transformers import LlamaConfig
 
+from tests.v1.core.utils import new_kv_cache_layer, new_mamba_layer
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
+    MambaConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
@@ -15,9 +17,22 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
+from vllm.model_executor.layers.mamba.ops import ssu_dispatch
+from vllm.platforms import current_platform
 from vllm.v1.coop.config import CoopConfig, SlotSpec
+from vllm.v1.coop.kv_cache import (
+    get_slot_cache_budgets,
+    plan_slot_kv_cache,
+    validate_shared_mamba_ssu,
+)
 from vllm.v1.coop.slot import RequestRegistry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
+from vllm.v1.core.kv_cache_planning import (
+    get_global_kv_cache_groups,
+    get_kv_cache_configs,
+)
+from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.workspace import (
     WorkspaceManager,
     current_workspace_manager,
@@ -118,6 +133,7 @@ def test_coop_rejects_different_gpu_selections(make_config):
     ("section", "setting", "value", "error"),
     [
         ("model_config", "enforce_eager", False, "requires enforce_eager"),
+        ("model_config", "original_max_model_len", -1, "fixed positive max_model_len"),
         ("scheduler_config", "async_scheduling", True, "native synchronous scheduler"),
         ("cache_config", "enable_prefix_caching", True, "prefix caching disabled"),
         (
@@ -157,6 +173,116 @@ def test_coop_rejects_cache_fractions_that_exhaust_the_budget(
 def test_coop_requires_memory_headroom(make_config):
     with pytest.raises(ValueError, match="safety_margin_bytes"):
         CoopConfig((SlotSpec("a", make_config()),), 2 << 30)
+
+
+@pytest.mark.parametrize(
+    ("fractions", "expected"),
+    [
+        ((0.5, None, None), {"a": 42, "b": 21, "c": 21}),
+        ((0.25, 0.25, 0.25), {"a": 21, "b": 21, "c": 21}),
+    ],
+)
+def test_coop_divides_cache_budget_after_shared_headroom(
+    make_config, fractions, expected
+):
+    slots = tuple(
+        SlotSpec(model_id, make_config(), static_cache_fraction=fraction)
+        for model_id, fraction in zip("abc", fractions)
+    )
+    config = CoopConfig(slots, device_soft_limit_bytes=120, safety_margin_bytes=4)
+
+    assert (
+        get_slot_cache_budgets(
+            config, free_bytes=92, total_bytes=100, transient_peak_bytes=3
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("free_bytes", "error"),
+    [
+        (54, r"no KV cache budget \(-1 bytes\)"),
+        (55, r"no KV cache budget \(0 bytes\)"),
+        (56, "slot 'a' received a KV cache budget of 0 bytes"),
+    ],
+)
+def test_coop_rejects_exhausted_cache_budget(make_config, free_bytes, error):
+    config = CoopConfig(
+        (SlotSpec("a", make_config(), static_cache_fraction=0.5),),
+        device_soft_limit_bytes=50,
+        safety_margin_bytes=4,
+    )
+
+    with pytest.raises(ValueError, match=error):
+        get_slot_cache_budgets(
+            config, free_bytes=free_bytes, total_bytes=100, transient_peak_bytes=1
+        )
+
+
+def test_coop_uses_native_capacity_for_mixed_cache_groups(make_config):
+    cfg = make_config()
+    cfg.cache_config.kv_cache_layout = "LBNHC"
+    spec = SlotSpec("mixed", cfg)
+    layers = {
+        "full": new_kv_cache_layer(block_size=16),
+        "window": new_kv_cache_layer(block_size=16, sliding_window=32),
+    }
+    groups = get_global_kv_cache_groups(cfg, [layers])
+    assert len(groups) == 2
+    budget = 1 << 20
+    (expected,) = get_kv_cache_configs(cfg, [layers], [budget], groups)
+
+    with pytest.raises(ValueError, match=r"slot 'mixed'.*1-byte budget"):
+        plan_slot_kv_cache(spec, layers, groups, 1)
+    worker_cache, scheduler_cache = plan_slot_kv_cache(spec, layers, groups, budget)
+
+    assert worker_cache is not scheduler_cache
+    assert scheduler_cache.num_blocks == worker_cache.num_blocks == expected.num_blocks
+    assert scheduler_cache.kv_cache_groups == expected.kv_cache_groups
+    assert scheduler_cache.kv_cache_layout == worker_cache.kv_cache_layout == "LBNHC"
+    assert scheduler_cache.hash_block_size == worker_cache.hash_block_size == 16
+    assert scheduler_cache.pipeline_stages == worker_cache.pipeline_stages
+    assert (
+        cfg.cache_config.kv_cache_size_tokens == get_kv_cache_capacity(cfg, expected)[0]
+    )
+
+
+def test_coop_requires_matching_ssu_settings_only_for_mamba2_slots(make_config):
+    first = SlotSpec("first", make_config())
+    second = SlotSpec("second", make_config())
+    first.vllm_config.mamba_config = MambaConfig(backend="flashinfer")
+    second.vllm_config.mamba_config = MambaConfig(
+        backend="flashinfer", ssu_algorithm="horizontal"
+    )
+    mamba_layer = new_mamba_layer()
+
+    validate_shared_mamba_ssu(
+        [(first, [mamba_layer]), (second, [new_kv_cache_layer()])]
+    )
+    with pytest.raises(ValueError, match="first.*second.*Mamba2 SSU settings"):
+        validate_shared_mamba_ssu([(first, [mamba_layer]), (second, [mamba_layer])])
+
+
+def test_mamba_ssu_reinitializes_when_settings_change_in_the_same_process(
+    make_config, monkeypatch
+):
+    cfg = make_config()
+    layers = {"mamba": new_mamba_layer()}
+    groups = get_global_kv_cache_groups(cfg, [layers])
+    cache = KVCacheConfig(num_blocks=2, kv_cache_groups=groups, kv_cache_tensors=[])
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(ssu_dispatch, "_mamba_ssu_backend", None)
+    monkeypatch.setattr(ssu_dispatch, "_flashinfer_replayssm_kernel", None)
+
+    ssu_dispatch.initialize_mamba_ssu_backend(MambaConfig(), cache)
+    ssu_dispatch.initialize_mamba_ssu_backend(
+        MambaConfig(stochastic_rounding_philox_rounds=16), cache
+    )
+
+    assert ssu_dispatch.get_mamba_ssu_backend()._mamba_config == MambaConfig(
+        stochastic_rounding_philox_rounds=16
+    )
 
 
 def test_request_ids_are_isolated_across_slots_and_reuse():
