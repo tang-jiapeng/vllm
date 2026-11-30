@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from vllm.v1.coop.config import SlotSpec
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+
+@dataclass
+class WorkerModelSlot:
+    """Worker-owned runner, workspace lane, and planned cache configurations."""
+
+    spec: "SlotSpec"
+    lane_id: int
+    model_runner: "GPUModelRunner"
+    kv_cache_config: "KVCacheConfig | None" = None
+    scheduler_kv_cache_config: "KVCacheConfig | None" = None
+
+
+@dataclass
+class EngineModelSlot:
+    """Engine-owned scheduler and request namespace."""
+
+    spec: "SlotSpec"
+    scheduler: "Scheduler"
+    generation: int = 0
+
+
+@dataclass(frozen=True)
+class RequestHandle:
+    """Identifies one admission of an external request within a slot."""
+
+    model_id: str
+    slot_generation: int
+    external_request_id: str
+    internal_request_id: str
+
+
+class RequestRegistry:
+    """Active request identities, updated by the engine owner thread."""
+
+    def __init__(self) -> None:
+        self._active_keys: set[tuple[str, int, str]] = set()
+        self._requests: dict[str, RequestHandle] = {}
+
+    def register(
+        self, model_id: str, slot_generation: int, external_request_id: str
+    ) -> RequestHandle:
+        key = (model_id, slot_generation, external_request_id)
+        if key in self._active_keys:
+            raise ValueError(
+                f"Request {external_request_id!r} is already active in "
+                f"slot {model_id!r}"
+            )
+
+        handle = RequestHandle(*key, uuid4().hex)
+        self._active_keys.add(key)
+        self._requests[handle.internal_request_id] = handle
+        return handle
+
+    def get(self, internal_request_id: str) -> RequestHandle | None:
+        return self._requests.get(internal_request_id)
+
+    def remove(self, internal_request_id: str) -> RequestHandle | None:
+        handle = self._requests.pop(internal_request_id, None)
+        if handle is not None:
+            self._active_keys.remove(
+                (handle.model_id, handle.slot_generation, handle.external_request_id)
+            )
+        return handle
+
+    def clear(self) -> None:
+        self._requests.clear()
+        self._active_keys.clear()

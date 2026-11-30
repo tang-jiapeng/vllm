@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from math import fsum
+
+from pydantic import Field
+
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
+from vllm.config.utils import config
+
+
+@config(frozen=True)
+class SlotSpec:
+    """Configuration owned by a single model slot."""
+
+    model_id: str = Field(min_length=1)
+    """Routing name unique among configured slots."""
+    vllm_config: VllmConfig = Field()
+    """Fresh native configuration owned by this slot."""
+    max_queued_reqs: int = Field(default=64, gt=0)
+    """Maximum number of admitted requests, including running requests."""
+    static_cache_fraction: float | None = Field(default=None, gt=0, le=1)
+    """Share of the startup cache budget. Unspecified slots split the remainder."""
+
+
+@config(frozen=True)
+class CoopConfig:
+    """Fixed model slots for single-device eager execution.
+
+    All slots share one physical GPU; `assigned_physical_gpu_ids` is set
+    process-wide by vLLM's platform layer and cannot be changed to a different
+    GPU later in the same process.
+    """
+
+    slots: tuple[SlotSpec, ...] = Field(min_length=1)
+    """Model slots in round-robin order."""
+    device_soft_limit_bytes: int = Field(gt=0)
+    """Soft limit on device-visible memory use, in bytes."""
+    safety_margin_bytes: int = Field(default=2 << 30, ge=0)
+    """Headroom reserved outside the static cache budget, in bytes."""
+
+    def __post_init__(self) -> None:
+        if self.safety_margin_bytes >= self.device_soft_limit_bytes:
+            raise ValueError(
+                "safety_margin_bytes must be below device_soft_limit_bytes"
+            )
+
+        fractions = [
+            slot.static_cache_fraction
+            for slot in self.slots
+            if slot.static_cache_fraction is not None
+        ]
+        assigned_fraction = fsum(fractions)
+        if assigned_fraction > 1:
+            raise ValueError("static_cache_fraction values must sum to at most 1")
+        if assigned_fraction == 1 and len(fractions) < len(self.slots):
+            raise ValueError("No cache budget remains for slots without a fraction")
+
+        first = self.slots[0].vllm_config
+        model_ids: set[str] = set()
+        owned_configs: set[int] = set()
+        for slot in self.slots:
+            if slot.model_id in model_ids:
+                raise ValueError(f"Duplicate model_id {slot.model_id!r}")
+            model_ids.add(slot.model_id)
+            cfg = slot.vllm_config
+            for owned in (
+                cfg,
+                cfg.model_config,
+                cfg.cache_config,
+                cfg.parallel_config,
+                cfg.scheduler_config,
+                cfg.compilation_config,
+                cfg.compilation_config.static_forward_context,
+            ):
+                if id(owned) in owned_configs:
+                    raise ValueError(
+                        f"Slot {slot.model_id!r} shares mutable configuration"
+                    )
+                owned_configs.add(id(owned))
+
+            reason = _unsupported_configuration(cfg)
+            if reason is not None:
+                raise ValueError(f"Slot {slot.model_id!r}: {reason}")
+            if (
+                cfg.parallel_config.assigned_physical_gpu_ids
+                != first.parallel_config.assigned_physical_gpu_ids
+            ):
+                raise ValueError("All slots must use the same GPU selection")
+            if (
+                cfg.kernel_config.ir_op_priority != first.kernel_config.ir_op_priority
+                or cfg.compilation_config.ir_enable_torch_wrap
+                != first.compilation_config.ir_enable_torch_wrap
+                or cfg.parallel_config.distributed_timeout_seconds
+                != first.parallel_config.distributed_timeout_seconds
+            ):
+                raise ValueError("All slots must agree on IR and distributed settings")
+
+
+def _unsupported_configuration(cfg: VllmConfig) -> str | None:
+    model = cfg.model_config
+    parallel = cfg.parallel_config
+    scheduler = cfg.scheduler_config
+    compilation = cfg.compilation_config
+    cache = cfg.cache_config
+    offload = cfg.offload_config
+
+    if cfg.device_config.device_type != "cuda":
+        return "Coop requires a CUDA or ROCm device"
+    if (
+        parallel.world_size_across_dp != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.distributed_executor_backend != "uni"
+        or (
+            parallel.assigned_physical_gpu_ids is not None
+            and len(parallel.assigned_physical_gpu_ids) != 1
+        )
+    ):
+        return "Coop requires a single GPU rank with the uniprocess executor"
+    if (
+        model is None
+        or model.runner_type != "generate"
+        or model.is_encoder_decoder
+        or model.is_diffusion
+    ):
+        return "Coop requires a decoder-only autoregressive model"
+    mm = model.multimodal_config
+    if mm is not None and (not mm.language_model_only or mm.enable_mm_embeds):
+        return "Coop requires language_model_only for multimodal models"
+    if (
+        not model.enforce_eager
+        or compilation.mode != CompilationMode.NONE
+        or compilation.cudagraph_mode != CUDAGraphMode.NONE
+    ):
+        return "Coop requires enforce_eager with compilation and CUDA Graphs disabled"
+    if model.max_model_len <= 0 or model.original_max_model_len == -1:
+        return "Coop requires a fixed positive max_model_len"
+    if (
+        scheduler.async_scheduling is not False
+        or scheduler.scheduler_cls is not None
+        or scheduler.prefill_schedule_interval != 1
+    ):
+        return "Coop requires the native synchronous scheduler and prefill interval 1"
+    if (
+        scheduler.max_num_scheduled_tokens is not None
+        and scheduler.max_num_scheduled_tokens > scheduler.max_num_batched_tokens
+    ):
+        return "max_num_scheduled_tokens must not exceed max_num_batched_tokens"
+    if cache.enable_prefix_caching or cache.enable_extensible_kv_cache:
+        return "Coop requires static KV caches with prefix caching disabled"
+    if (
+        cache.kv_cache_memory_bytes is not None
+        or cache.num_gpu_blocks_override is not None
+    ):
+        return "Coop manages the KV budget and does not accept per-slot cache overrides"
+    if compilation.static_forward_context or cache.num_gpu_blocks is not None:
+        return "Coop requires a configuration that has not been used to start a runner"
+
+    features = (
+        ("LoRA", cfg.lora_config is not None),
+        ("speculative decoding", cfg.speculative_config is not None),
+        ("sleep mode", model.enable_sleep_mode),
+        ("microbatching", parallel.use_ubatching),
+        ("expert parallelism", parallel.enable_expert_parallel),
+        (
+            "KV or encoder cache transfer",
+            cfg.kv_transfer_config is not None or cfg.ec_transfer_config is not None,
+        ),
+        (
+            "weight offloading",
+            offload.offload_backend != "auto"
+            or offload.uva.cpu_offload_gb > 0
+            or offload.prefetch.offload_group_size > 0,
+        ),
+    )
+    for feature, enabled in features:
+        if enabled:
+            return f"Coop does not support {feature}"
+    return None
