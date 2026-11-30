@@ -10,7 +10,9 @@ from traceback import clear_frames
 
 from msgspec.structs import replace
 
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
+from vllm.sampling_params import SamplingParams
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.slot import EngineModelSlot, RequestHandle, RequestRegistry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
@@ -19,8 +21,43 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.gpu.sample.logit_bias import (
+    MAX_NUM_ALLOWED_TOKEN_IDS,
+    MAX_NUM_LOGIT_BIAS_TOKENS,
+    MAX_NUM_STOP_TOKEN_IDS,
+)
 
 logger = init_logger(__name__)
+
+
+def _validate_sampler_limits(params: SamplingParams, prompt_len: int) -> None:
+    # MRV2 stages the seed as int64 and the minimum sequence length as int32.
+    if params.seed is not None and not -(1 << 63) <= params.seed < (1 << 63):
+        raise VLLMValidationError("seed must fit in int64", parameter="seed")
+    if prompt_len + params.min_tokens >= (1 << 31):
+        raise VLLMValidationError(
+            "prompt length plus min_tokens must fit in int32", parameter="min_tokens"
+        )
+
+    sizes = (
+        (
+            "allowed_token_ids",
+            len(params.allowed_token_ids or ()),
+            MAX_NUM_ALLOWED_TOKEN_IDS,
+        ),
+        ("logit_bias", len(params.logit_bias or ()), MAX_NUM_LOGIT_BIAS_TOKENS),
+        (
+            "stop_token_ids",
+            len(params.all_stop_token_ids) if params.min_tokens else 0,
+            MAX_NUM_STOP_TOKEN_IDS,
+        ),
+    )
+    for parameter, size, limit in sizes:
+        if size > limit:
+            raise VLLMValidationError(
+                f"{parameter} has {size} entries, exceeding the Runner limit {limit}",
+                parameter=parameter,
+            )
 
 
 @dataclass(frozen=True)
@@ -81,13 +118,18 @@ class CoopEngineCore:
             self._fail(error)
             raise
 
+    def check_admission(self, model_id: str) -> EngineModelSlot:
+        """Check a slot's capacity before preparing a request."""
+        self.check_running()
+        slot = self.slots[model_id]
+        if slot.scheduler.get_num_unfinished_requests() >= slot.spec.max_queued_reqs:
+            raise ValueError(f"Coop slot {model_id!r} has reached max_queued_reqs")
+        return slot
+
     def add_request(self, model_id: str, request: EngineCoreRequest) -> RequestHandle:
         """Admit a preprocessed text request with an external request ID."""
-        self._check_running()
-        slot = self.slots[model_id]
+        slot = self.check_admission(model_id)
         scheduler = slot.scheduler
-        if scheduler.get_num_unfinished_requests() >= slot.spec.max_queued_reqs:
-            raise ValueError(f"Coop slot {model_id!r} has reached max_queued_reqs")
         params = request.sampling_params
         if (
             params is None
@@ -116,6 +158,7 @@ class CoopEngineCore:
                 f"{len(tokens)}-token prompt exceeds max_num_scheduled_tokens "
                 f"({scheduler.max_num_scheduled_tokens})"
             )
+        _validate_sampler_limits(params, len(tokens))
 
         external_id = request.request_id
         if request.external_req_id is not None:
@@ -137,6 +180,14 @@ class CoopEngineCore:
             raise
         return handle
 
+    def abort_requests(self, model_id: str, internal_ids: list[str]) -> None:
+        """Clean up requests whose outputs have already been finalized."""
+        self.check_running()
+        for request in self.slots[model_id].scheduler.finish_requests(
+            internal_ids, RequestStatus.FINISHED_ABORTED
+        ):
+            self._retire(request.request_id)
+
     def cancel(self, handle: RequestHandle) -> bool:
         """Queue cancellation of a live admission. May be called from any thread."""
         internal_id = handle.internal_request_id
@@ -148,7 +199,7 @@ class CoopEngineCore:
 
     def step(self) -> CoopStepResult:
         """Advance one runnable slot and return native request outputs."""
-        self._check_running()
+        self.check_running()
         try:
             outputs = self._apply_cancellations()
             for _ in self._slot_order:
@@ -243,12 +294,12 @@ class CoopEngineCore:
             self._pending_cancellations.discard(internal_id)
             return self._requests.remove(internal_id)
 
-    def _check_owner_thread(self) -> None:
+    def check_owner_thread(self) -> None:
         if get_ident() != self._owner_thread:
             raise RuntimeError("Coop engine operations require the owner thread")
 
-    def _check_running(self) -> None:
-        self._check_owner_thread()
+    def check_running(self) -> None:
+        self.check_owner_thread()
         if self._failed:
             raise RuntimeError("Coop engine has failed")
         if self._closed:
@@ -264,7 +315,7 @@ class CoopEngineCore:
 
     def close(self) -> None:
         """Release all slots and discard their pending requests."""
-        self._check_owner_thread()
+        self.check_owner_thread()
         with self._cancel_lock:
             self._closed = True
             self._pending_cancellations.clear()

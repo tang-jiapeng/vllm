@@ -4,14 +4,19 @@
 from contextlib import contextmanager
 
 import pytest
-from transformers import LlamaConfig
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import LlamaConfig, TokenizersBackend
 
 from vllm import SamplingParams
 from vllm.engine.arg_utils import EngineArgs
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
-from vllm.v1.coop.config import CoopConfig, SlotSpec
+from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams
+from vllm.v1.coop import CoopConfig, CoopOfflineRunner, SlotSpec
 from vllm.v1.coop.engine_core import CoopEngineCore
 from vllm.v1.engine import EngineCoreRequest, FinishReason
+from vllm.v1.worker.gpu.sample.logit_bias import MAX_NUM_ALLOWED_TOKEN_IDS
 
 pytestmark = [
     pytest.mark.skip_global_cleanup,
@@ -22,7 +27,7 @@ pytestmark = [
 
 
 @pytest.fixture
-def make_engine(tmp_path, monkeypatch):
+def make_coop_config(tmp_path, monkeypatch):
     monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     LlamaConfig(
@@ -35,9 +40,21 @@ def make_engine(tmp_path, monkeypatch):
         num_key_value_heads=2,
         max_position_embeddings=64,
     ).save_pretrained(tmp_path)
+    tokenizer = Tokenizer(
+        models.WordLevel(
+            {"[PAD]": 0, "[UNK]": 1, "hello": 2, "world": 3, "answer": 4},
+            unk_token="[UNK]",
+        )
+    )
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.decoder = decoders.WordPiece()
+    TokenizersBackend(
+        tokenizer_object=tokenizer, unk_token="[UNK]", pad_token="[PAD]"
+    ).save_pretrained(tmp_path)
 
-    @contextmanager
-    def make(*, chunked_prefill=True, max_num_scheduled_tokens=2):
+    def make(
+        *, chunked_prefill=True, max_num_scheduled_tokens=2, skip_tokenizer_init=True
+    ):
         args = EngineArgs(
             model=str(tmp_path),
             load_format="dummy",
@@ -49,7 +66,7 @@ def make_engine(tmp_path, monkeypatch):
             enable_chunked_prefill=chunked_prefill,
             enable_prefix_caching=False,
             enable_extensible_kv_cache=False,
-            skip_tokenizer_init=True,
+            skip_tokenizer_init=skip_tokenizer_init,
             enforce_eager=True,
             async_scheduling=False,
         )
@@ -62,11 +79,18 @@ def make_engine(tmp_path, monkeypatch):
             )
             for model_id in ("a", "b")
         )
-        engine = CoopEngineCore(
-            CoopConfig(
-                slots, device_soft_limit_bytes=2 << 30, safety_margin_bytes=128 << 20
-            )
+        return CoopConfig(
+            slots, device_soft_limit_bytes=2 << 30, safety_margin_bytes=128 << 20
         )
+
+    return make
+
+
+@pytest.fixture
+def make_engine(make_coop_config):
+    @contextmanager
+    def make(**kwargs):
+        engine = CoopEngineCore(make_coop_config(**kwargs))
         try:
             yield engine
         finally:
@@ -163,3 +187,182 @@ def test_coop_waiting_cancel_releases_capacity_for_same_external_id(make_engine)
         for entry in step.outputs
         if entry.output.finish_reason == FinishReason.LENGTH
     } == {replacement, peer}
+
+
+@pytest.fixture
+def offline_runner(make_coop_config):
+    with CoopOfflineRunner(make_coop_config(skip_tokenizer_init=False)) as runner:
+        yield runner
+
+
+def greedy(**kwargs):
+    return SamplingParams(
+        temperature=0, ignore_eos=True, allowed_token_ids=[4], **kwargs
+    )
+
+
+def test_coop_offline_text_and_token_prompts_match_and_keep_their_slot(offline_runner):
+    runner = offline_runner
+    runner.add_request("a", "same", "hello world", greedy(max_tokens=2, logprobs=1))
+    runner.add_request(
+        "b", "same", TokensPrompt(prompt_token_ids=[2, 3]), greedy(max_tokens=2)
+    )
+
+    (first,) = runner.step()
+    first_tokens = list(first.output.outputs[0].token_ids)
+    results = {entry.model_id: entry for entry in runner.run_until_complete()}
+
+    assert first_tokens == list(first.output.outputs[0].token_ids) == [4]
+    assert set(results) == {"a", "b"}
+    for entry in results.values():
+        assert entry.request_id == entry.output.request_id == "same"
+        assert entry.output.prompt_token_ids == [2, 3]
+        (completion,) = entry.output.outputs
+        assert list(completion.token_ids) == [4, 4]
+        assert completion.text.strip() == "answer answer"
+        assert completion.finish_reason == "length"
+    assert len(results["a"].output.outputs[0].logprobs) == 2
+
+
+def test_coop_offline_stop_string_releases_scheduler_for_id_reuse(offline_runner):
+    runner = offline_runner
+    handle = runner.add_request(
+        "a", "same", "hello world", greedy(max_tokens=3, stop="answer")
+    )
+
+    (stop,) = runner.step()
+
+    assert stop.handle == handle
+    (completion,) = stop.output.outputs
+    assert completion.finish_reason == "stop"
+    assert completion.stop_reason == "answer"
+    assert "answer" not in completion.text
+    replacement = runner.add_request("a", "same", [2, 3], greedy(max_tokens=1))
+    assert not runner.cancel(handle)
+    (after,) = runner.run_until_complete()
+    assert after.handle == replacement
+    assert after.output.outputs[0].finish_reason == "length"
+
+
+def test_coop_offline_delta_drains_only_undelivered_chunks(offline_runner):
+    runner = offline_runner
+    runner.add_request(
+        "a",
+        "stream",
+        [2, 3],
+        greedy(max_tokens=3, logprobs=1, output_kind=RequestOutputKind.DELTA),
+    )
+
+    (delivered,) = runner.step()
+    (remaining,) = runner.run_until_complete()
+
+    assert list(delivered.output.outputs[0].token_ids) == [4]
+    assert list(remaining.output.outputs[0].token_ids) == [4, 4]
+    assert len(remaining.output.outputs[0].logprobs) == 2
+    assert remaining.output.finished
+
+
+def test_coop_offline_checks_capacity_before_render_and_drains_cancel(offline_runner):
+    runner = offline_runner
+    handle = runner.add_request(
+        "a",
+        "same",
+        "hello world",
+        greedy(max_tokens=3, output_kind=RequestOutputKind.DELTA),
+    )
+    with pytest.raises(ValueError, match="max_queued_reqs"):
+        runner.add_request("a", "overflow", [64], greedy(max_tokens=1))
+    (delivered,) = runner.step()
+    with pytest.raises(ValueError, match="max_queued_reqs"):
+        runner.add_request("a", "overflow", "hello world", greedy(max_tokens=1))
+    assert runner.cancel(handle)
+
+    (aborted,) = runner.run_until_complete()
+
+    assert aborted.handle == handle
+    assert aborted.cancelled
+    assert not aborted.output.outputs[0].token_ids
+    assert list(delivered.output.outputs[0].token_ids) == [4]
+    replacement = runner.add_request("a", "same", [2, 3], greedy(max_tokens=1))
+    (after,) = runner.run_until_complete()
+    assert after.handle == replacement
+    assert not after.cancelled
+
+
+def test_coop_offline_rejects_invalid_text_inputs_before_admission(offline_runner):
+    runner = offline_runner
+    params = greedy(max_tokens=1)
+    with pytest.raises(KeyError, match="unknown"):
+        runner.add_request("unknown", "same", "hello world", params)
+    with pytest.raises(VLLMValidationError, match="out of vocabulary"):
+        runner.add_request("a", "same", [64], params)
+    with pytest.raises(ValueError, match="room for at least one"):
+        runner.add_request("a", "same", [2] * 64, params)
+    with pytest.raises(ValueError, match="explicit seed"):
+        runner.add_request("a", "same", [2], SamplingParams(temperature=0.7))
+    with pytest.raises(ValueError, match="structured outputs"):
+        runner.add_request(
+            "a",
+            "same",
+            [2],
+            greedy(structured_outputs=StructuredOutputsParams(choice=["answer"])),
+        )
+    handle = runner.add_request("a", "same", [2, 3], params)
+    (valid,) = runner.run_until_complete()
+    assert valid.handle == handle
+    assert valid.output.finished
+
+
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.FINAL_ONLY, RequestOutputKind.DELTA]
+)
+def test_coop_offline_cancel_discards_undelivered_output(offline_runner, output_kind):
+    runner = offline_runner
+    handle = runner.add_request(
+        "a",
+        "cancel",
+        "hello world",
+        greedy(
+            max_tokens=3,
+            logprobs=1,
+            output_kind=output_kind,
+            stop="never matched by the generated answer",
+        ),
+    )
+    delivered = runner.step()
+    assert runner.cancel(handle)
+
+    (result,) = runner.run_until_complete()
+    (completion,) = result.output.outputs
+
+    assert result.cancelled
+    assert completion.text == ""
+    assert list(completion.token_ids) == []
+    assert completion.logprobs is None
+    if output_kind == RequestOutputKind.DELTA:
+        (first,) = delivered
+        assert list(first.output.outputs[0].token_ids) == [4]
+    else:
+        assert delivered == []
+
+
+def test_coop_offline_checks_sampler_buffers_before_admission(offline_runner):
+    runner = offline_runner
+    params = [
+        ("seed", SamplingParams(temperature=0.7, seed=1 << 63)),
+        ("min_tokens", greedy(max_tokens=1 << 31, min_tokens=1 << 31)),
+        (
+            "allowed_token_ids",
+            SamplingParams(
+                temperature=0,
+                allowed_token_ids=[4] * (MAX_NUM_ALLOWED_TOKEN_IDS + 1),
+            ),
+        ),
+    ]
+    for parameter, sampling_params in params:
+        with pytest.raises(VLLMValidationError, match=parameter):
+            runner.add_request("a", "same", [2, 3], sampling_params)
+
+    valid = runner.add_request("a", "same", [2, 3], greedy(max_tokens=1))
+    peer = runner.add_request("b", "same", [2, 3], greedy(max_tokens=1))
+    assert {result.handle for result in runner.run_until_complete()} == {valid, peer}
