@@ -4,10 +4,11 @@
 from contextlib import contextmanager
 
 import pytest
+import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import LlamaConfig, TokenizersBackend
 
-from vllm import SamplingParams
+from vllm import LLM, SamplingParams
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
@@ -27,7 +28,7 @@ pytestmark = [
 
 
 @pytest.fixture
-def make_coop_config(tmp_path, monkeypatch):
+def tiny_model_path(tmp_path, monkeypatch):
     monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     LlamaConfig(
@@ -40,24 +41,29 @@ def make_coop_config(tmp_path, monkeypatch):
         num_key_value_heads=2,
         max_position_embeddings=64,
     ).save_pretrained(tmp_path)
-    tokenizer = Tokenizer(
-        models.WordLevel(
-            {"[PAD]": 0, "[UNK]": 1, "hello": 2, "world": 3, "answer": 4},
-            unk_token="[UNK]",
-        )
-    )
+    vocab = {"[PAD]": 0, "[UNK]": 1, "hello": 2, "world": 3, "answer": 4}
+    vocab.update({f"token{i}": i for i in range(5, 64)})
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
     tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
     tokenizer.decoder = decoders.WordPiece()
     TokenizersBackend(
         tokenizer_object=tokenizer, unk_token="[UNK]", pad_token="[PAD]"
     ).save_pretrained(tmp_path)
+    return tmp_path
 
+
+@pytest.fixture
+def make_tiny_model_args(tiny_model_path):
     def make(
-        *, chunked_prefill=True, max_num_scheduled_tokens=2, skip_tokenizer_init=True
+        *,
+        chunked_prefill=True,
+        max_num_scheduled_tokens=2,
+        skip_tokenizer_init=True,
+        load_format="dummy",
     ):
-        args = EngineArgs(
-            model=str(tmp_path),
-            load_format="dummy",
+        return dict(
+            model=str(tiny_model_path),
+            load_format=load_format,
             dtype="float16",
             max_model_len=64,
             max_num_seqs=2,
@@ -70,10 +76,17 @@ def make_coop_config(tmp_path, monkeypatch):
             enforce_eager=True,
             async_scheduling=False,
         )
+
+    return make
+
+
+@pytest.fixture
+def make_coop_config(make_tiny_model_args):
+    def make(**kwargs):
         slots = tuple(
             SlotSpec(
                 model_id,
-                args.create_engine_config(),
+                EngineArgs(**make_tiny_model_args(**kwargs)).create_engine_config(),
                 max_queued_reqs=1,
                 static_cache_fraction=0.05,
             )
@@ -366,3 +379,49 @@ def test_coop_offline_checks_sampler_buffers_before_admission(offline_runner):
     valid = runner.add_request("a", "same", [2, 3], greedy(max_tokens=1))
     peer = runner.add_request("b", "same", [2, 3], greedy(max_tokens=1))
     assert {result.handle for result in runner.run_until_complete()} == {valid, peer}
+
+
+def test_coop_offline_interleaved_slots_match_native_llm(
+    tiny_model_path, make_tiny_model_args, make_coop_config
+):
+    from transformers import LlamaForCausalLM
+
+    config = LlamaConfig.from_pretrained(tiny_model_path)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(47)
+        LlamaForCausalLM(config).save_pretrained(tiny_model_path)
+
+    prompt = TokensPrompt(prompt_token_ids=[2, 3, 4, 3, 2])
+    params = {
+        "a": SamplingParams(temperature=0, max_tokens=3, ignore_eos=True),
+        "b": SamplingParams(
+            temperature=0.7, top_k=16, seed=47, max_tokens=3, ignore_eos=True
+        ),
+    }
+
+    args = dict(load_format="auto", skip_tokenizer_init=False)
+    llm = LLM(**make_tiny_model_args(**args), kv_cache_memory_bytes=16 << 20)
+    try:
+        expected = {
+            name: llm.generate([prompt], sampling, use_tqdm=False)[0].outputs[0]
+            for name, sampling in params.items()
+        }
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+        llm.llm_engine.renderer.shutdown()
+
+    with CoopOfflineRunner(make_coop_config(**args)) as runner:
+        for name, sampling in params.items():
+            runner.add_request(name, "same", prompt, sampling)
+        results = runner.run_until_complete()
+
+    assert len(results) == len(expected)
+    assert {item.model_id for item in results} == expected.keys()
+    for item in results:
+        assert item.request_id == item.output.request_id == "same"
+        assert item.output.finished
+        (output,) = item.output.outputs
+        baseline = expected[item.model_id]
+        assert output.token_ids == baseline.token_ids
+        assert output.text == baseline.text
+        assert output.finish_reason == baseline.finish_reason == "length"
