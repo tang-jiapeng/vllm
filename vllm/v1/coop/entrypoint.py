@@ -14,7 +14,7 @@ from vllm.logger import init_logger
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers import renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
-from vllm.sampling_params import SamplingParams, SamplingType
+from vllm.sampling_params import SamplingParams
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.engine_core import CoopEngineCore, CoopStepResult
 from vllm.v1.coop.slot import RequestHandle
@@ -45,6 +45,12 @@ class CoopOutput:
         return self.output.outputs[0].finish_reason == str(FinishReason.ABORT)
 
 
+def _abort_all_requests(output_processor: OutputProcessor) -> None:
+    output_processor.abort_requests(
+        list(output_processor.request_states), internal=True
+    )
+
+
 @dataclass
 class _FrontendSlot:
     input_processor: InputProcessor
@@ -71,11 +77,7 @@ class CoopOfflineRunner:
                     collect_stats=False,
                     stream_interval=cfg.scheduler_config.stream_interval,
                 )
-                self._cleanup.callback(
-                    output_processor.abort_requests,
-                    output_processor.request_states.keys(),
-                    internal=True,
-                )
+                self._cleanup.callback(_abort_all_requests, output_processor)
                 self._slots[spec.model_id] = _FrontendSlot(
                     input_processor, output_processor
                 )
@@ -92,18 +94,8 @@ class CoopOfflineRunner:
     ) -> RequestHandle:
         """Enqueue one text prompt or an explicit list of token IDs."""
         self._engine.check_admission(model_id)
-        if not isinstance(request_id, str):
-            raise TypeError("request_id must be a string")
-        if not isinstance(sampling_params, SamplingParams):
-            raise TypeError("sampling_params must be a SamplingParams")
-        if sampling_params.n != 1 or sampling_params.structured_outputs is not None:
-            raise ValueError(
-                "Coop requires n=1 and does not support structured outputs"
-            )
         # InputProcessor deep-copies params for generation and tokenizer updates.
         sampling_params = replace(sampling_params, skip_clone=False)
-        if sampling_params.sampling_type == SamplingType.RANDOM:
-            raise ValueError("Coop requires an explicit seed for random sampling")
 
         slot = self._slots[model_id]
         processor = slot.input_processor
@@ -113,23 +105,12 @@ class CoopOfflineRunner:
             sampling_params.stop or sampling_params.bad_words
         ):
             raise ValueError("Stop strings and bad words require a tokenizer")
-        native_prompt: str | TokensPrompt
-        if isinstance(prompt, str):
-            native_prompt = prompt
+        if isinstance(prompt, list):
+            native_prompt: str | TokensPrompt = TokensPrompt(
+                prompt_token_ids=list(prompt)
+            )
         else:
-            if isinstance(prompt, dict) and prompt.keys() == {"prompt_token_ids"}:
-                prompt = prompt["prompt_token_ids"]
-            if not isinstance(prompt, list):
-                raise TypeError(
-                    "Coop prompts must be text or a list of integer token IDs"
-                )
-            if not 0 < len(prompt) < model_config.max_model_len:
-                raise ValueError(
-                    "Coop prompt must leave room for at least one output token"
-                )
-            if any(type(token) is not int for token in prompt):
-                raise TypeError("Coop token IDs must be integers")
-            native_prompt = TokensPrompt(prompt_token_ids=prompt.copy())
+            native_prompt = prompt
 
         (rendered,) = renderer.render_cmpl(
             [parse_model_prompt(model_config, native_prompt)]
@@ -152,7 +133,7 @@ class CoopOfflineRunner:
         try:
             handle = self._engine.add_request(model_id, request)
         except BaseException as error:
-            if not self._engine.slots:
+            if self._engine.failed:
                 self._close_after_error(error)
             raise
         internal_id = handle.internal_request_id

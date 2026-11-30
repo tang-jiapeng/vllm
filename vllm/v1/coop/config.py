@@ -25,7 +25,12 @@ class SlotSpec:
 
 @config(frozen=True)
 class CoopConfig:
-    """Fixed model slots for single-device eager execution."""
+    """Fixed model slots for single-device eager execution.
+
+    All slots share one physical GPU; `assigned_physical_gpu_ids` is set
+    process-wide by vLLM's platform layer and cannot be changed to a different
+    GPU later in the same process.
+    """
 
     slots: tuple[SlotSpec, ...] = Field(min_length=1)
     """Model slots in round-robin order."""

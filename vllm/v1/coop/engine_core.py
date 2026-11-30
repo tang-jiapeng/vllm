@@ -12,7 +12,7 @@ from msgspec.structs import replace
 
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.slot import EngineModelSlot, RequestHandle, RequestRegistry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
@@ -135,7 +135,6 @@ class CoopEngineCore:
             params is None
             or params.n != 1
             or params.max_tokens is None
-            or params.structured_outputs is not None
             or request.pooling_params is not None
             or request.lora_request is not None
             or request.mm_features
@@ -144,6 +143,10 @@ class CoopEngineCore:
             or request.abort_immediately
         ):
             raise ValueError("Coop requires a single text generation request")
+        if params.structured_outputs is not None:
+            raise ValueError("Coop does not support structured outputs")
+        if params.sampling_type == SamplingType.RANDOM:
+            raise ValueError("Coop requires an explicit seed for random sampling")
         tokens = request.prompt_token_ids
         if tokens is None or not 0 < len(tokens) < scheduler.max_model_len:
             raise ValueError(
@@ -293,6 +296,10 @@ class CoopEngineCore:
         with self._cancel_lock:
             self._pending_cancellations.discard(internal_id)
             return self._requests.remove(internal_id)
+
+    @property
+    def failed(self) -> bool:
+        return self._failed
 
     def check_owner_thread(self) -> None:
         if get_ident() != self._owner_thread:

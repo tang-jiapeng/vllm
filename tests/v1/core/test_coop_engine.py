@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
+from threading import Thread
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import LlamaConfig, TokenizersBackend
 
 from vllm import LLM, SamplingParams
+from vllm.config import get_current_vllm_config_or_none
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
@@ -309,7 +311,7 @@ def test_coop_offline_rejects_invalid_text_inputs_before_admission(offline_runne
         runner.add_request("unknown", "same", "hello world", params)
     with pytest.raises(VLLMValidationError, match="out of vocabulary"):
         runner.add_request("a", "same", [64], params)
-    with pytest.raises(ValueError, match="room for at least one"):
+    with pytest.raises(VLLMValidationError, match="maximum model length"):
         runner.add_request("a", "same", [2] * 64, params)
     with pytest.raises(ValueError, match="explicit seed"):
         runner.add_request("a", "same", [2], SamplingParams(temperature=0.7))
@@ -425,3 +427,70 @@ def test_coop_offline_interleaved_slots_match_native_llm(
         assert output.token_ids == baseline.token_ids
         assert output.text == baseline.text
         assert output.finish_reason == baseline.finish_reason == "length"
+
+
+def test_coop_engine_rejects_unseeded_random_and_runs_worker_step_standalone(
+    make_engine,
+):
+    with make_engine() as engine:
+        unseeded = EngineCoreRequest(
+            request_id="rand",
+            prompt_token_ids=[1, 1],
+            mm_features=None,
+            sampling_params=SamplingParams(temperature=0.7, max_tokens=1),
+            pooling_params=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        with pytest.raises(ValueError, match="explicit seed"):
+            engine.add_request("a", unseeded)
+
+        engine.add_request("a", make_request("direct", max_tokens=1))
+        scheduled = engine.slots["a"].scheduler.schedule()
+        previous_config = get_current_vllm_config_or_none()
+        output = engine._worker.run_slot_step("a", scheduled)
+        assert get_current_vllm_config_or_none() is previous_config
+        assert len(output.sampled_token_ids) == 1
+
+
+def test_coop_engine_enforces_owner_thread_and_recovers_after_failed_init(
+    make_coop_config,
+):
+    bad_config = CoopConfig(
+        make_coop_config().slots,
+        device_soft_limit_bytes=128 << 20,
+        safety_margin_bytes=127 << 20,
+    )
+    with pytest.raises(ValueError, match="no KV cache budget"):
+        CoopEngineCore(bad_config)
+
+    with CoopOfflineRunner(make_coop_config(skip_tokenizer_init=False)) as runner:
+        errors: list[Exception] = []
+
+        def call_from_other_thread() -> None:
+            for op in (
+                runner.step,
+                lambda: runner.add_request("a", "x", [2, 3], greedy(max_tokens=1)),
+                runner.close,
+            ):
+                try:
+                    op()
+                except Exception as exc:
+                    errors.append(exc)
+
+        thread = Thread(target=call_from_other_thread)
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert len(errors) == 3
+        assert all(
+            isinstance(err, RuntimeError) and "owner thread" in str(err)
+            for err in errors
+        )
+
+        handle = runner.add_request("a", "ok", [2, 3], greedy(max_tokens=1))
+        (result,) = runner.run_until_complete()
+        assert result.handle == handle
+        assert result.output.finished

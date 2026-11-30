@@ -52,7 +52,12 @@ def use_slot_context(spec: SlotSpec, lane_id: int) -> Iterator[None]:
 
 
 class CoopMultiModelWorker:
-    """Initialize the slots in one GPU runtime owned by the creating thread."""
+    """Initialize the slots in one GPU runtime owned by the creating thread.
+
+    Sets `assigned_physical_gpu_ids` process-wide when configured; vLLM's
+    platform layer does not allow switching to a different physical GPU later
+    in the same process.
+    """
 
     def __init__(self, config: CoopConfig) -> None:
         if envs.VLLM_ENABLE_STARTUP_PLAN:
@@ -157,6 +162,8 @@ class CoopMultiModelWorker:
                 torch.accelerator.reset_peak_memory_stats(self.device)
                 runner.profile_run()
                 _, _, stats = self._log_memory(f"profile {model_id!r}")
+            # Track allocated activation delta; safety_margin_bytes absorbs
+            # caching-allocator reservation growth checked after KV init/warmup.
             transient_peak = max(
                 transient_peak,
                 stats["allocated_bytes.all.peak"]
@@ -261,9 +268,10 @@ class CoopMultiModelWorker:
     def run_slot_step(
         self, model_id: str, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput:
-        """Execute an already scheduled step in the active slot context."""
-        runner = self.slots[model_id].model_runner
-        with self._compute_stream:
+        """Execute a scheduled step in its slot context and compute stream."""
+        slot = self.slots[model_id]
+        runner = slot.model_runner
+        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
             output = runner.execute_model(scheduler_output)
             if output is None:
                 output = runner.sample_tokens(None)
@@ -289,7 +297,6 @@ def _warmup_slot(slot: WorkerModelSlot) -> None:
     num_tokens = min(runner.max_num_reqs, runner.max_num_tokens)
     _, sample_hidden_states = runner._dummy_run(num_tokens, skip_eplb=True)
     runner._dummy_sampler_run(hidden_states=sample_hidden_states)
-    set_random_seed(slot.spec.vllm_config.model_config.seed)
 
 
 def _shutdown_slot(slot: WorkerModelSlot) -> None:
