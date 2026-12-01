@@ -1,0 +1,368 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Experimental OpenAI-compatible HTTP server for multi-model Coop serving."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import yaml
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+from vllm.engine.arg_utils import EngineArgs
+from vllm.exceptions import VLLMValidationError
+from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.v1.coop.async_engine import AsyncCoopEngine
+from vllm.v1.coop.config import CoopConfig, SlotSpec
+
+
+class _CompletionRequest(BaseModel):
+    model: str
+    prompt: str | list[int]
+    max_tokens: int = Field(default=64, gt=0)
+    temperature: float = Field(default=0.0, ge=0.0)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    seed: int | None = None
+    stop: str | list[str] | None = None
+    ignore_eos: bool = False
+    stream: bool = False
+
+
+class _ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class _ChatCompletionRequest(BaseModel):
+    model: str
+    messages: list[_ChatMessage] = Field(min_length=1)
+    max_tokens: int = Field(default=64, gt=0)
+    temperature: float = Field(default=0.0, ge=0.0)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    seed: int | None = None
+    stop: str | list[str] | None = None
+    ignore_eos: bool = False
+    stream: bool = False
+
+
+def load_coop_config(path: str | Path) -> CoopConfig:
+    """Load a multi-model `CoopConfig` from a YAML or JSON configuration file."""
+    config_path = Path(path)
+    raw = (
+        json.loads(config_path.read_text())
+        if config_path.suffix.lower() == ".json"
+        else yaml.safe_load(config_path.read_text())
+    )
+    if not isinstance(raw, dict) or not raw.get("slots"):
+        raise ValueError("Coop config file must define a non-empty 'slots' list")
+
+    slots: list[SlotSpec] = []
+    for entry in raw["slots"]:
+        model_id = entry["model_id"]
+        engine_kwargs: dict[str, Any] = dict(entry.get("engine_args", {}))
+        engine_kwargs.setdefault("model", entry["model"])
+        engine_kwargs.setdefault("language_model_only", True)
+        engine_kwargs.setdefault("enable_chunked_prefill", True)
+        engine_kwargs.setdefault("enable_prefix_caching", False)
+        engine_kwargs.setdefault("enable_extensible_kv_cache", False)
+        engine_kwargs.setdefault("async_scheduling", False)
+        engine_kwargs.setdefault("max_num_seqs", 4)
+        engine_kwargs.setdefault("stream_interval", 1)
+
+        use_graph = entry.get("cudagraph_decode_only", True)
+        if use_graph:
+            engine_kwargs["enforce_eager"] = False
+            max_seqs = int(engine_kwargs["max_num_seqs"])
+            compilation = CompilationConfig(
+                mode=CompilationMode.NONE,
+                cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                decode_cudagraph_capture_request_sizes=list(range(1, max_seqs + 1)),
+            )
+        else:
+            engine_kwargs["enforce_eager"] = True
+            compilation = CompilationConfig(
+                mode=CompilationMode.NONE,
+                cudagraph_mode=CUDAGraphMode.NONE,
+            )
+
+        vllm_cfg = EngineArgs(
+            **engine_kwargs, compilation_config=compilation
+        ).create_engine_config()
+        slots.append(
+            SlotSpec(
+                model_id=model_id,
+                vllm_config=vllm_cfg,
+                max_queued_reqs=entry.get("max_queued_reqs", 64),
+                static_cache_fraction=entry.get("static_cache_fraction"),
+            )
+        )
+
+    soft_limit = raw.get("device_soft_limit_bytes")
+    if soft_limit is None and "device_soft_limit_gib" in raw:
+        soft_limit = int(float(raw["device_soft_limit_gib"]) * (1 << 30))
+    if soft_limit is None:
+        raise ValueError(
+            "Coop config must set device_soft_limit_bytes or device_soft_limit_gib"
+        )
+
+    return CoopConfig(
+        slots=tuple(slots),
+        device_soft_limit_bytes=int(soft_limit),
+        safety_margin_bytes=int(raw.get("safety_margin_bytes", 2 << 30)),
+        async_pipeline=bool(raw.get("async_pipeline", True)),
+        elastic_mode=raw.get("elastic_mode", "shared_vmm"),
+        elastic_backend=raw.get("elastic_backend", "auto"),
+        reclaim_idle_after_ms=float(raw.get("reclaim_idle_after_ms", 0.0)),
+        active_shrink_headroom_blocks=int(raw.get("active_shrink_headroom_blocks", 2)),
+        spatial_mode=raw.get("spatial_mode", "auto"),
+        spatial_min_speedup_ratio=float(raw.get("spatial_min_speedup_ratio", 1.02)),
+    )
+
+
+def _sampling_params(
+    req: _CompletionRequest | _ChatCompletionRequest,
+) -> SamplingParams:
+    return SamplingParams(
+        max_tokens=req.max_tokens,
+        temperature=req.temperature,
+        top_p=req.top_p,
+        seed=req.seed,
+        stop=req.stop,
+        ignore_eos=req.ignore_eos,
+        output_kind=(
+            RequestOutputKind.DELTA if req.stream else RequestOutputKind.FINAL_ONLY
+        ),
+    )
+
+
+def _check_model(engine: AsyncCoopEngine, model_id: str) -> None:
+    if model_id not in engine.model_ids:
+        raise HTTPException(status_code=404, detail=f"Model {model_id!r} not found")
+
+
+def build_coop_app(
+    engine: AsyncCoopEngine, *, manage_lifecycle: bool = False
+) -> FastAPI:
+    """Create a FastAPI app serving all `N` co-resident models in `engine`."""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if manage_lifecycle:
+            await engine.start()
+        try:
+            yield
+        finally:
+            if manage_lifecycle:
+                await engine.aclose()
+
+    app = FastAPI(title="vLLM Multi-Model Coop Server", lifespan=lifespan)
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", "models": list(engine.model_ids)}
+
+    @app.get("/v1/models")
+    async def list_models() -> dict[str, Any]:
+        created = int(time.time())
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": mid,
+                    "object": "model",
+                    "created": created,
+                    "owned_by": "vllm-coop",
+                }
+                for mid in engine.model_ids
+            ],
+        }
+
+    @app.get("/v1/coop/stats")
+    async def coop_stats() -> dict[str, Any]:
+        ledger = await engine.memory_ledger()
+        elastic = await engine.elastic_stats()
+        spatial = await engine.spatial_stats()
+        return {
+            "models": list(engine.model_ids),
+            "memory_ledger": {
+                "cache_budget": ledger.cache_budget,
+                "available_cache_bytes": ledger.available_cache_bytes,
+                "slot_bytes": dict(ledger.slot_bytes),
+                "device_memory": asdict(ledger.device_memory),
+            },
+            "elastic_stats": asdict(elastic),
+            "spatial_stats": asdict(spatial),
+        }
+
+    @app.post("/v1/completions", response_model=None)
+    async def completions(req: _CompletionRequest) -> Any:
+        _check_model(engine, req.model)
+        params = _sampling_params(req)
+        req_id = f"cmpl-{uuid4().hex}"
+        created = int(time.time())
+
+        if req.stream:
+
+            async def event_stream() -> AsyncIterator[str]:
+                try:
+                    async for out in engine.generate(
+                        req.model, req.prompt, params, request_id=req_id
+                    ):
+                        choice = out.outputs[0]
+                        payload = {
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": req.model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "text": choice.text,
+                                    "finish_reason": choice.finish_reason,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(payload)}\n\n"
+                except (ValueError, VLLMValidationError) as error:
+                    yield f"data: {json.dumps({'error': str(error)})}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+        try:
+            final = None
+            async for out in engine.generate(
+                req.model, req.prompt, params, request_id=req_id
+            ):
+                final = out
+        except (ValueError, VLLMValidationError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        assert final is not None
+        choice = final.outputs[0]
+        prompt_tokens = len(final.prompt_token_ids or ())
+        completion_tokens = len(choice.token_ids)
+        return {
+            "id": req_id,
+            "object": "text_completion",
+            "created": created,
+            "model": req.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "text": choice.text,
+                    "finish_reason": choice.finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }
+
+    @app.post("/v1/chat/completions", response_model=None)
+    async def chat_completions(req: _ChatCompletionRequest) -> Any:
+        _check_model(engine, req.model)
+        prompt = await engine.render_chat(
+            req.model, [m.model_dump() for m in req.messages]
+        )
+        params = _sampling_params(req)
+        req_id = f"chatcmpl-{uuid4().hex}"
+        created = int(time.time())
+
+        if req.stream:
+
+            async def event_stream() -> AsyncIterator[str]:
+                first = True
+                try:
+                    async for out in engine.generate(
+                        req.model, prompt, params, request_id=req_id
+                    ):
+                        choice = out.outputs[0]
+                        delta: dict[str, Any] = {"content": choice.text}
+                        if first:
+                            delta["role"] = "assistant"
+                            first = False
+                        payload = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": req.model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": delta,
+                                    "finish_reason": choice.finish_reason,
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(payload)}\n\n"
+                except (ValueError, VLLMValidationError) as error:
+                    yield f"data: {json.dumps({'error': str(error)})}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+        try:
+            final = None
+            async for out in engine.generate(
+                req.model, prompt, params, request_id=req_id
+            ):
+                final = out
+        except (ValueError, VLLMValidationError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        assert final is not None
+        choice = final.outputs[0]
+        prompt_tokens = len(final.prompt_token_ids or ())
+        completion_tokens = len(choice.token_ids)
+        return {
+            "id": req_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": req.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": choice.text},
+                    "finish_reason": choice.finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        }
+
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+
+    config = load_coop_config(args.config)
+    engine = AsyncCoopEngine(config)
+    app = build_coop_app(engine, manage_lifecycle=True)
+    uvicorn.run(app, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

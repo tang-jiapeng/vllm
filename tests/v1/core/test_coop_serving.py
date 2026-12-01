@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import json
 
+import httpx
 import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import LlamaConfig, TokenizersBackend
@@ -13,6 +15,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.coop import AsyncCoopEngine, CoopConfig, SlotSpec
+from vllm.v1.coop.serving import build_coop_app, load_coop_config
 
 pytestmark = [
     pytest.mark.skip_global_cleanup,
@@ -121,5 +124,105 @@ def test_async_coop_engine_streams_concurrent_models_and_cancels(tiny_serving_mo
             assert set(ledger.slot_bytes) == {"model-a", "model-b"}
             spatial = await engine.spatial_stats()
             assert spatial.configured_mode == "auto"
+
+    asyncio.run(run())
+
+
+def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tmp_path):
+    cfg_file = tmp_path / "coop.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "device_soft_limit_bytes": 2 << 30,
+                "safety_margin_bytes": 128 << 20,
+                "async_pipeline": True,
+                "elastic_mode": "static",
+                "spatial_mode": "off",
+                "slots": [
+                    {
+                        "model_id": mid,
+                        "model": str(tiny_serving_model),
+                        "max_queued_reqs": 4,
+                        "static_cache_fraction": 0.05,
+                        "cudagraph_decode_only": True,
+                        "engine_args": {
+                            "load_format": "dummy",
+                            "dtype": "float16",
+                            "max_model_len": 64,
+                            "max_num_seqs": 2,
+                            "max_num_batched_tokens": 64,
+                            "seed": 0,
+                        },
+                    }
+                    for mid in ("model-a", "model-b")
+                ],
+            }
+        )
+    )
+    config = load_coop_config(cfg_file)
+
+    async def run() -> None:
+        async with AsyncCoopEngine(config) as engine:
+            app = build_coop_app(engine)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                models_resp = await client.get("/v1/models")
+                assert models_resp.status_code == 200
+                assert [m["id"] for m in models_resp.json()["data"]] == [
+                    "model-a",
+                    "model-b",
+                ]
+
+                missing = await client.post(
+                    "/v1/completions", json={"model": "nope", "prompt": "hello"}
+                )
+                assert missing.status_code == 404
+
+                resp_a, resp_b = await asyncio.gather(
+                    client.post(
+                        "/v1/completions",
+                        json={
+                            "model": "model-a",
+                            "prompt": "hello world",
+                            "max_tokens": 4,
+                            "ignore_eos": True,
+                        },
+                    ),
+                    client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "model-b",
+                            "messages": [{"role": "user", "content": "hello"}],
+                            "max_tokens": 4,
+                            "ignore_eos": True,
+                        },
+                    ),
+                )
+                assert resp_a.status_code == 200
+                assert resp_a.json()["usage"]["completion_tokens"] == 4
+                assert resp_b.status_code == 200
+                assert resp_b.json()["usage"]["completion_tokens"] == 4
+
+                sse_resp = await client.post(
+                    "/v1/completions",
+                    json={
+                        "model": "model-a",
+                        "prompt": "hello",
+                        "max_tokens": 3,
+                        "ignore_eos": True,
+                        "stream": True,
+                    },
+                )
+                assert sse_resp.status_code == 200
+                assert "data: [DONE]" in sse_resp.text
+
+                stats_resp = await client.get("/v1/coop/stats")
+                assert stats_resp.status_code == 200
+                assert set(stats_resp.json()["memory_ledger"]["slot_bytes"]) == {
+                    "model-a",
+                    "model-b",
+                }
 
     asyncio.run(run())
