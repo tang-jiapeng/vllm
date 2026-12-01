@@ -251,7 +251,56 @@ def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tm
                     "model-b",
                 }
 
+                metrics_resp = await client.get("/metrics")
+                assert metrics_resp.status_code == 200
+                assert "text/plain" in metrics_resp.headers["content-type"]
+                assert 'vllm_coop_slot_kv_bytes{model="model-a"}' in metrics_resp.text
+                assert (
+                    'vllm_coop_requests_total{model="model-a"} 1' in metrics_resp.text
+                )
+                assert "vllm_coop_vmm_compactions_total" in metrics_resp.text
+                assert "vllm_coop_spatial_ooo_completions_total" in metrics_resp.text
+
+                # Verify zero-copy intra-process CoopPipeline over AsyncCoopEngine.
+                from vllm.v1.coop import CoopPipeline, PipelineStage
+
+                pipeline = CoopPipeline(
+                    [
+                        PipelineStage(
+                            "model-a",
+                            SamplingParams(
+                                temperature=0.0, max_tokens=3, ignore_eos=True
+                            ),
+                        ),
+                        PipelineStage(
+                            "model-b",
+                            SamplingParams(
+                                temperature=0.0, max_tokens=2, ignore_eos=True
+                            ),
+                        ),
+                    ]
+                )
+                pipe_res = await pipeline.arun(engine, "hello")
+                assert len(pipe_res.stages) == 2
+                assert len(pipe_res.stages[0].output.outputs[0].token_ids) == 3
+                assert len(pipe_res.final_output.outputs[0].token_ids) == 2
+
     asyncio.run(run())
+
+
+@pytest.mark.cpu_test
+def test_vllm_serve_cli_parses_coop_config():
+    from vllm.entrypoints.cli.serve import ServeSubcommand
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = FlexibleArgumentParser()
+    subparsers = parser.add_subparsers(dest="subparser")
+    ServeSubcommand().subparser_init(subparsers)
+    parsed = parser.parse_args(
+        ["serve", "--coop-config", "coop.yaml", "--port", "9000"]
+    )
+    assert parsed.coop_config == "coop.yaml"
+    assert parsed.port == 9000
 
 
 @pytest.mark.cpu_test

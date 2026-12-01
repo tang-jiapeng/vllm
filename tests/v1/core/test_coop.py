@@ -280,6 +280,50 @@ def test_coop_validates_rfc2_execution_and_multimodal_options(make_config):
         )
 
 
+@pytest.mark.cpu_test
+def test_coop_validates_pr2_prefix_compaction_and_weight_elasticity(make_config):
+    cfg_a, cfg_b = make_config(), make_config()
+    cfg_a.cache_config.enable_prefix_caching = True
+    cfg_b.cache_config.enable_prefix_caching = True
+
+    ok = CoopConfig(
+        (
+            SlotSpec("a", cfg_a, min_kv_fraction=0.3),
+            SlotSpec("b", cfg_b, min_kv_fraction=0.3),
+        ),
+        device_soft_limit_bytes=8 << 30,
+        elastic_mode="shared_vmm",
+        vmm_rebalance_cooldown_ms=50.0,
+        vmm_tail_compaction=True,
+        weight_elasticity="sleep_cpu",
+        offload_weights_after_ms=100.0,
+    )
+    assert ok.vmm_tail_compaction is True
+    assert ok.weight_elasticity == "sleep_cpu"
+
+    with pytest.raises(ValueError, match="min_kv_fraction"):
+        CoopConfig(
+            (
+                SlotSpec("a", cfg_a, min_kv_fraction=0.6),
+                SlotSpec("b", cfg_b, min_kv_fraction=0.5),
+            ),
+            device_soft_limit_bytes=8 << 30,
+        )
+
+    with pytest.raises(ValueError, match="weight_elasticity"):
+        CoopConfig(
+            (SlotSpec("a", cfg_a),),
+            device_soft_limit_bytes=8 << 30,
+            elastic_mode="static",
+            weight_elasticity="sleep_cpu",
+        )
+
+    cfg_b.cache_config.prefix_caching_hash_algo = "xxhash"
+    cfg_a.cache_config.prefix_caching_hash_algo = "sha256"
+    with pytest.raises(ValueError, match="prefix_caching_hash_algo"):
+        CoopConfig((SlotSpec("a", cfg_a), SlotSpec("b", cfg_b)), 8 << 30)
+
+
 @pytest.mark.parametrize(
     ("second_fraction", "error"), [(None, "remains"), (0.5, "sum")]
 )

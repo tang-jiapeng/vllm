@@ -397,18 +397,22 @@ class VMMKVPoolController:
 
         min_floor = self._min_protected_blocks(slot, cache)
         target = gate.reclaimable_tail_target(min_floor, self._active_headroom_blocks)
-        if (
-            allow_compact
-            and self._allow_tail_compaction
-            and (
-                target >= gate.committed_blocks
-                or cache.physical_bytes_for(target) >= cache.physical_bytes
+        if allow_compact and self._allow_tail_compaction:
+            pool = slot.scheduler.kv_cache_manager.block_pool
+            live_count = sum(
+                1 for blk in pool.blocks[1 : gate.committed_blocks] if blk.ref_cnt > 0
             )
-            and self.compact_active_tail(slot) > 0
-        ):
-            target = gate.reclaimable_tail_target(
-                min_floor, self._active_headroom_blocks
+            optimal_target = max(
+                min_floor, 1 + live_count + self._active_headroom_blocks
             )
+            if (
+                cache.physical_bytes_for(optimal_target)
+                < cache.physical_bytes_for(target)
+                and self.compact_active_tail(slot) > 0
+            ):
+                target = gate.reclaimable_tail_target(
+                    min_floor, self._active_headroom_blocks
+                )
         if target >= gate.committed_blocks:
             return 0
         kept_bytes = cache.physical_bytes_for(target)
