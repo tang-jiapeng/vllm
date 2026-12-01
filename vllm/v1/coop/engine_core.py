@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from threading import Lock, get_ident
 from time import monotonic
 from traceback import clear_frames
@@ -28,7 +29,7 @@ from vllm.v1.coop.slot import (
     SlotState,
     WorkerModelSlot,
 )
-from vllm.v1.coop.telemetry import StepTelemetry
+from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -97,6 +98,32 @@ class _PendingSlotStep:
     scheduled: SchedulerOutput
     raw_output: ModelRunnerOutput | AsyncModelRunnerOutput
     cleaned_count: int
+    is_prefill: bool = False
+    uses_graph: bool = False
+
+
+def _step_may_replay_graph(
+    scheduler: Scheduler,
+    worker_slot: WorkerModelSlot,
+    scheduled: SchedulerOutput,
+) -> bool:
+    """Mirror native decode_graph_eligible conservatively for shared-pool safety."""
+    if not worker_slot.graph_captured or not scheduled.total_num_scheduled_tokens:
+        return False
+    if len(scheduled.num_scheduled_tokens) > worker_slot.captured_decode_max_reqs:
+        return False
+    for req_id, tokens in scheduled.num_scheduled_tokens.items():
+        req = scheduler.requests.get(req_id)
+        if req is None:
+            return True
+        prior_computed = req.num_computed_tokens - tokens
+        # Native runner treats both decode and 1-token prompt continuations as
+        # decode-graph eligible (see GPUModelRunner._prepare_inputs).
+        is_decode = prior_computed >= req.num_prompt_tokens
+        is_one_token_ext = tokens == 1 and prior_computed > 0
+        if not (is_decode or is_one_token_ext):
+            return False
+    return True
 
 
 def _count_decode_and_prefill(
@@ -136,6 +163,8 @@ class CoopEngineCore:
         self._in_flight: deque[_PendingSlotStep] = deque()
         self._in_flight_models: set[str] = set()
         self._next_step_id = 0
+        self._overlapped_steps = 0
+        self._serialized_steps = 0
         self._memory_controller: VMMKVPoolController | None = None
         try:
             self._worker = CoopMultiModelWorker(config)
@@ -256,12 +285,18 @@ class CoopEngineCore:
             self._memory_controller is not None
             and self._worker.slots[model_id].memory.state is SlotState.IDLE_RECLAIMED
         ):
-            self._memory_controller.wake(
-                self.slots,
-                slot,
-                monotonic(),
-                in_flight_models=self._in_flight_models,
-            )
+            try:
+                self._memory_controller.wake(
+                    self.slots,
+                    slot,
+                    monotonic(),
+                    in_flight_models=self._in_flight_models,
+                )
+            except ValueError:
+                raise
+            except BaseException as error:
+                self._fail(error)
+                raise
             scheduler = slot.scheduler
 
         external_id = request.request_id
@@ -330,6 +365,15 @@ class CoopEngineCore:
             return ElasticStats("static")
         return self._memory_controller.stats
 
+    def spatial_stats(self) -> SpatialStats:
+        """Return profiling-gated spatial co-execution state and counters."""
+        self.check_running()
+        return dataclass_replace(
+            self._worker.spatial_stats,
+            overlapped_steps=self._overlapped_steps,
+            serialized_steps=self._serialized_steps,
+        )
+
     def step(self) -> CoopStepResult:
         """Advance one runnable slot and return native request outputs."""
         self.check_running()
@@ -395,11 +439,40 @@ class CoopEngineCore:
                 pipelined=pipelined,
             )
             self._next_step_id += 1
+            is_prefill = num_prefill_tokens > 0
+            uses_graph = _step_may_replay_graph(scheduler, worker_slot, scheduled)
+            wait_for_stream = None
+            if self._in_flight:
+                prev = self._in_flight[-1]
+                # Slots share the process-global CUDA/HIP Graph pool; never
+                # overlap two Graph replays concurrently across streams.
+                complementary = (
+                    prev.is_prefill != is_prefill
+                    and not (prev.uses_graph and uses_graph)
+                    and prev.scheduled.total_num_scheduled_tokens > 0
+                    and scheduled.total_num_scheduled_tokens > 0
+                )
+                if self._worker.spatial_stats.enabled and complementary:
+                    self._overlapped_steps += 1
+                else:
+                    wait_for_stream = self._worker.slots[prev.model_id].compute_stream
+                    self._serialized_steps += 1
             raw_output = self._worker.launch_slot_step(
-                model_id, scheduled, telemetry=telemetry
+                model_id,
+                scheduled,
+                telemetry=telemetry,
+                wait_for_stream=wait_for_stream,
             )
         self._in_flight.append(
-            _PendingSlotStep(model_id, slot, scheduled, raw_output, len(cleaned))
+            _PendingSlotStep(
+                model_id,
+                slot,
+                scheduled,
+                raw_output,
+                len(cleaned),
+                is_prefill,
+                uses_graph,
+            )
         )
         self._in_flight_models.add(model_id)
 

@@ -63,6 +63,7 @@ class WorkerModelSlot:
     spec: "SlotSpec"
     lane_id: int
     model_runner: "GPUModelRunner"
+    compute_stream: "torch.Stream | None" = None
     kv_cache_config: "KVCacheConfig | None" = None
     scheduler_kv_cache_config: "KVCacheConfig | None" = None
     graph_captured: bool = False

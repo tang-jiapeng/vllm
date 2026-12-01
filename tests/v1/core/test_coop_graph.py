@@ -213,3 +213,103 @@ def test_coop_async_pipeline_cancels_in_flight_peer_and_closes_cleanly(
         assert reused.external_request_id == "req"
 
     assert not is_workspace_manager_initialized()
+
+
+def test_coop_spatial_auto_and_complementary_preserve_outputs(tiny_graph_model):
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    long_prompt = [2, 3, 4, 5] * 4
+
+    def run(spatial_mode: str):
+        config = CoopConfig(
+            slots=tuple(
+                SlotSpec(
+                    model_id,
+                    _make_slot_config(tiny_graph_model, graph=True),
+                    max_queued_reqs=2,
+                    static_cache_fraction=0.05,
+                )
+                for model_id in ("a", "b")
+            ),
+            device_soft_limit_bytes=2 << 30,
+            safety_margin_bytes=128 << 20,
+            async_pipeline=True,
+            spatial_mode=spatial_mode,  # type: ignore[arg-type]
+        )
+        with CoopOfflineRunner(config) as runner:
+            runner.add_request("a", "r1", [2, 3], params)
+            runner.step()
+            runner.add_request("b", "r1", long_prompt, params)
+            outputs = runner.run_until_complete()
+            stats = runner.spatial_stats()
+            telemetry = runner.drain_telemetry(wait=True)
+        tokens = {
+            item.model_id: list(item.output.outputs[0].token_ids) for item in outputs
+        }
+        return tokens, stats, telemetry
+
+    off_tokens, off_stats, _ = run("off")
+    auto_tokens, auto_stats, _ = run("auto")
+    comp_tokens, comp_stats, comp_steps = run("complementary")
+
+    assert auto_tokens == off_tokens
+    assert comp_tokens == off_tokens
+    assert off_stats.enabled is False
+    assert auto_stats.probe_serial_ms is not None and auto_stats.probe_serial_ms > 0
+    assert (
+        auto_stats.probe_concurrent_ms is not None
+        and auto_stats.probe_concurrent_ms > 0
+    )
+    assert comp_stats.enabled is True
+    assert comp_stats.overlapped_steps >= 1
+    assert all(
+        step.gpu_ms is not None and step.gpu_ms > 0
+        for step in comp_steps
+        if step.num_scheduled_tokens > 0
+    )
+
+
+def test_coop_spatial_serializes_one_token_prefill_tail_graph(tiny_graph_model):
+    # A 9-token prompt with max_num_batched_tokens=8 splits into 8 (eager) + 1
+    # (decode-graph-eligible tail). That 1-token tail must not overlap a peer
+    # Decode Graph sharing the process-global Graph pool.
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+
+    def make_cfg(spatial_mode: str) -> CoopConfig:
+        slots = []
+        for mid in ("a", "b"):
+            cfg = _make_slot_config(tiny_graph_model, graph=True)
+            cfg.scheduler_config.max_num_batched_tokens = 8
+            slots.append(
+                SlotSpec(mid, cfg, max_queued_reqs=2, static_cache_fraction=0.05)
+            )
+        return CoopConfig(
+            slots=tuple(slots),
+            device_soft_limit_bytes=2 << 30,
+            safety_margin_bytes=128 << 20,
+            async_pipeline=True,
+            spatial_mode=spatial_mode,  # type: ignore[arg-type]
+        )
+
+    def run(spatial_mode: str):
+        with CoopOfflineRunner(make_cfg(spatial_mode)) as runner:
+            runner.add_request("a", "r1", [2, 3], params)
+            runner.step()
+            runner.add_request("b", "r1", [2, 3, 4, 5, 2, 3, 4, 5, 2], params)
+            outputs = runner.run_until_complete()
+            steps = runner.drain_telemetry(wait=True)
+            stats = runner.spatial_stats()
+        tokens = {
+            item.model_id: list(item.output.outputs[0].token_ids) for item in outputs
+        }
+        return tokens, steps, stats
+
+    off_tokens, _, _ = run("off")
+    comp_tokens, comp_steps, comp_stats = run("complementary")
+    assert comp_tokens == off_tokens
+    tail_steps = [
+        s for s in comp_steps if s.model_id == "b" and s.num_prefill_tokens == 1
+    ]
+    assert len(tail_steps) == 1 and tail_steps[0].exec_mode == "full"
+    # Only the 8-token eager prefill chunk overlaps slot "a"'s decode; the
+    # 1-token Graph-eligible tail must be serialized.
+    assert comp_stats.overlapped_steps == 1

@@ -38,7 +38,7 @@ from vllm.v1.coop.kv_cache import (
 )
 from vllm.v1.coop.memory import DeviceMemory, GlobalMemoryLedger
 from vllm.v1.coop.slot import WorkerModelSlot
-from vllm.v1.coop.telemetry import AsyncStepTimer, StepTelemetry
+from vllm.v1.coop.telemetry import AsyncStepTimer, SpatialStats, StepTelemetry
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.utils import clear_layer_kv_caches
@@ -85,6 +85,7 @@ class CoopMultiModelWorker:
         self._cleanup.callback(_runtime_lock.release)
         self.slots: dict[str, WorkerModelSlot] = {}
         self.ledger: GlobalMemoryLedger | None = None
+        self.spatial_stats = SpatialStats(configured_mode=config.spatial_mode)
         self._cache_layouts: dict[
             str, tuple[dict[str, KVCacheLayerConfig], list[KVCacheGroup]]
         ] = {}
@@ -157,12 +158,21 @@ class CoopMultiModelWorker:
         init_workspace_manager(self.device, num_ubatches=1, num_lanes=len(config.slots))
         self._cleanup.callback(reset_workspace_manager)
 
+    def _slot_stream(self, slot: WorkerModelSlot) -> torch.Stream:
+        return slot.compute_stream or self._compute_stream
+
     def _load_slots(self, config: CoopConfig) -> None:
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+        use_per_slot_streams = config.spatial_mode != "off" and len(config.slots) > 1
         self._cleanup.callback(self.slots.clear)
         for lane_id, spec in enumerate(config.slots):
-            with use_slot_context(spec, lane_id):
+            stream = (
+                torch.Stream(device=self.device)
+                if use_per_slot_streams
+                else self._compute_stream
+            )
+            with use_slot_context(spec, lane_id), stream:
                 set_random_seed(spec.vllm_config.model_config.seed)
                 runner = GPUModelRunner(spec.vllm_config, self.device)
                 if (
@@ -172,7 +182,7 @@ class CoopMultiModelWorker:
                     runner.observability_config = replace(
                         runner.observability_config, cudagraph_metrics=True
                     )
-                slot = WorkerModelSlot(spec, lane_id, runner)
+                slot = WorkerModelSlot(spec, lane_id, runner, compute_stream=stream)
                 self._cleanup.callback(_shutdown_slot, slot)
                 logger.info(
                     "Loading Coop slot %r on workspace lane %d", spec.model_id, lane_id
@@ -190,11 +200,11 @@ class CoopMultiModelWorker:
             use_vmm = False
 
         layouts = {}
-        transient_peak = 0
+        slot_peaks: list[int] = []
         graph_reserve = 0
         for model_id, slot in self.slots.items():
             runner = slot.model_runner
-            with use_slot_context(slot.spec, slot.lane_id):
+            with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
                 layouts[model_id] = prepare_slot_cache_layout(
                     slot.spec, runner, prefer_block_compact=use_vmm
                 )
@@ -209,11 +219,14 @@ class CoopMultiModelWorker:
                     graph_reserve += runner.profile_cudagraph_memory()
             # Track allocated activation delta; safety_margin_bytes absorbs
             # caching-allocator reservation growth checked after KV init/warmup.
-            transient_peak = max(
-                transient_peak,
-                stats["allocated_bytes.all.peak"]
-                - stats["allocated_bytes.all.current"],
+            slot_peaks.append(
+                stats["allocated_bytes.all.peak"] - stats["allocated_bytes.all.current"]
             )
+        # Spatial co-execution can overlap up to two slots' transient peaks.
+        if config.spatial_mode != "off" and len(slot_peaks) >= 2:
+            transient_peak = sum(sorted(slot_peaks, reverse=True)[:2])
+        else:
+            transient_peak = max(slot_peaks, default=0)
 
         validate_shared_mamba_ssu(
             (slot.spec, layouts[model_id][0].values())
@@ -306,7 +319,7 @@ class CoopMultiModelWorker:
         self._check_memory_limit("after KV allocation", limit)
 
         for model_id, slot in self.slots.items():
-            with use_slot_context(slot.spec, slot.lane_id):
+            with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
                 torch.accelerator.reset_peak_memory_stats(self.device)
                 _warmup_slot(slot)
                 self._check_memory_limit(f"warmup {model_id!r}", limit)
@@ -321,6 +334,87 @@ class CoopMultiModelWorker:
             self._cleanup.callback(self._release_slot_graphs, graph_slots)
         for slot in graph_slots:
             self._capture_slot_graphs(slot, limit)
+        self._configure_spatial(config)
+
+    def _configure_spatial(self, config: CoopConfig) -> None:
+        if config.spatial_mode == "off" or len(self.slots) < 2:
+            self.spatial_stats = SpatialStats(
+                configured_mode=config.spatial_mode, enabled=False
+            )
+            return
+        if config.spatial_mode == "complementary":
+            self.spatial_stats = SpatialStats(
+                configured_mode="complementary", enabled=True
+            )
+            return
+        serial_ms, concurrent_ms = self._probe_spatial_coexecution()
+        speedup = serial_ms / concurrent_ms if concurrent_ms > 0 else 0.0
+        enabled = speedup >= config.spatial_min_speedup_ratio
+        self.spatial_stats = SpatialStats(
+            configured_mode="auto",
+            enabled=enabled,
+            probe_serial_ms=serial_ms,
+            probe_concurrent_ms=concurrent_ms,
+            probe_speedup=speedup,
+        )
+        logger.info(
+            "Coop spatial probe: serial=%.3fms, concurrent=%.3fms, "
+            "speedup=%.3fx -> enabled=%s",
+            serial_ms,
+            concurrent_ms,
+            speedup,
+            enabled,
+        )
+
+    def _probe_spatial_coexecution(self) -> tuple[float, float]:
+        slot_a, slot_b = tuple(self.slots.values())[:2]
+
+        def probe_direction(
+            prefill_slot: WorkerModelSlot, decode_slot: WorkerModelSlot
+        ) -> tuple[float, float]:
+            stream_p = self._slot_stream(prefill_slot)
+            stream_d = self._slot_stream(decode_slot)
+            prefill_tokens = min(256, prefill_slot.model_runner.max_num_tokens)
+            decode_tokens = 1
+
+            def run_pair(*, concurrent: bool) -> float:
+                start = torch.Event(device=self.device, enable_timing=True)
+                end_p = torch.Event(device=self.device, enable_timing=True)
+                end_d = torch.Event(device=self.device, enable_timing=True)
+                torch.accelerator.synchronize(self.device)
+                with (
+                    use_slot_context(prefill_slot.spec, prefill_slot.lane_id),
+                    stream_p,
+                ):
+                    start.record(stream_p)
+                    prefill_slot.model_runner._dummy_run(prefill_tokens, skip_eplb=True)
+                    end_p.record(stream_p)
+                with (
+                    use_slot_context(decode_slot.spec, decode_slot.lane_id),
+                    stream_d,
+                ):
+                    if concurrent:
+                        stream_d.wait_event(start)
+                    else:
+                        stream_d.wait_stream(stream_p)
+                    decode_slot.model_runner._dummy_run(decode_tokens, skip_eplb=True)
+                    end_d.record(stream_d)
+                end_p.synchronize()
+                end_d.synchronize()
+                return max(start.elapsed_time(end_p), start.elapsed_time(end_d))
+
+            run_pair(concurrent=False)
+            run_pair(concurrent=True)
+            serial = sorted(run_pair(concurrent=False) for _ in range(3))[1]
+            concurrent = sorted(run_pair(concurrent=True) for _ in range(3))[1]
+            return serial, concurrent
+
+        ab = probe_direction(slot_a, slot_b)
+        ba = probe_direction(slot_b, slot_a)
+        # Gate conservatively on the slower direction so both pairings win.
+        speedup_ab = ab[0] / ab[1] if ab[1] > 0 else 0.0
+        speedup_ba = ba[0] / ba[1] if ba[1] > 0 else 0.0
+        return ab if speedup_ab <= speedup_ba else ba
 
     def _capture_slot_graphs(self, slot: WorkerModelSlot, limit: int) -> None:
         model_id = slot.spec.model_id
@@ -330,7 +424,7 @@ class CoopMultiModelWorker:
         if not manager.needs_capture():
             raise ValueError(f"Coop slot {model_id!r} has no CUDA Graphs to capture")
 
-        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+        with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
             torch.accelerator.reset_peak_memory_stats(self.device)
             start = perf_counter()
             slot.graph_capture_bytes = runner.capture_model(lock_current_lane_only=True)
@@ -369,7 +463,7 @@ class CoopMultiModelWorker:
         slot = self.slots[model_id]
         if slot.last_step_end_event is not None:
             slot.last_step_end_event.synchronize()
-        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+        with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
             if (cache := slot.model_runner.extensible_kv_cache) is not None:
                 cache.commit(0, shrink=True)
                 cache.warmup_committable_blocks = 0
@@ -410,7 +504,7 @@ class CoopMultiModelWorker:
             )
         if blocks <= cache.num_committed_blocks:
             return cache.num_committed_blocks
-        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+        with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
             torch.accelerator.empty_cache()
             free, total = torch.accelerator.get_memory_info(self.device)
             delta = cache.physical_bytes_for(blocks) - cache.physical_bytes
@@ -430,7 +524,7 @@ class CoopMultiModelWorker:
         assert cache is not None
         if target_blocks >= cache.num_committed_blocks:
             return 0
-        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+        with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
             freed = cache.shrink_committed(target_blocks)
             cache.warmup_committable_blocks = cache.num_committed_blocks
             slot.memory.physical_cache_bytes = cache.physical_bytes
@@ -438,7 +532,7 @@ class CoopMultiModelWorker:
 
     def rebuild_slot_cache(self, model_id: str, budget: int, limit: int) -> None:
         slot = self.slots[model_id]
-        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+        with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
             torch.accelerator.empty_cache()
             free, total = torch.accelerator.get_memory_info(self.device)
             if total - free + budget > limit:
@@ -566,10 +660,14 @@ class CoopMultiModelWorker:
         scheduler_output: "SchedulerOutput",
         *,
         telemetry: StepTelemetry | None = None,
+        wait_for_stream: torch.Stream | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         """Launch a scheduled step asynchronously in its slot context and stream."""
         slot = self.slots[model_id]
         runner = slot.model_runner
+        stream = self._slot_stream(slot)
+        if wait_for_stream is not None and wait_for_stream is not stream:
+            stream.wait_stream(wait_for_stream)
         timing = (
             self.step_timer.measure(telemetry)
             if telemetry is not None
@@ -577,7 +675,7 @@ class CoopMultiModelWorker:
         )
         with (
             use_slot_context(slot.spec, slot.lane_id),
-            self._compute_stream,
+            stream,
             timing as set_graph_stats,
         ):
             output = runner.execute_model(scheduler_output)

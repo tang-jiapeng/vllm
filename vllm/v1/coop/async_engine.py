@@ -1,0 +1,369 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncGenerator, Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from queue import Empty, Queue
+from threading import Event, Lock, Thread
+from typing import Any
+from uuid import uuid4
+
+from vllm.inputs import TokensPrompt
+from vllm.logger import init_logger
+from vllm.outputs import RequestOutput
+from vllm.sampling_params import SamplingParams
+from vllm.v1.coop.config import CoopConfig
+from vllm.v1.coop.entrypoint import CoopOfflineRunner, CoopOutput
+from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
+from vllm.v1.coop.slot import RequestHandle
+from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
+
+logger = init_logger(__name__)
+
+_SENTINEL = object()
+
+
+class CoopQueueFullError(RuntimeError):
+    """Raised when `AsyncCoopEngine` command backpressure limit is reached."""
+
+
+@dataclass
+class _StreamState:
+    loop: asyncio.AbstractEventLoop
+    queue: asyncio.Queue[object]
+
+
+@dataclass
+class _AddRequestCmd:
+    model_id: str
+    request_id: str
+    prompt: str | list[int] | TokensPrompt
+    sampling_params: SamplingParams
+    stream: _StreamState
+    admit_future: asyncio.Future[RequestHandle]
+
+
+@dataclass
+class _QueryCmd:
+    fn: Callable[[CoopOfflineRunner], Any]
+    loop: asyncio.AbstractEventLoop
+    future: asyncio.Future[Any]
+
+
+class AsyncCoopEngine:
+    """Asyncio frontend driving `CoopOfflineRunner` on one dedicated owner thread."""
+
+    def __init__(
+        self,
+        config: CoopConfig,
+        *,
+        max_pending_commands: int = 256,
+        max_commands_per_tick: int = 32,
+    ) -> None:
+        self._config = config
+        self._model_ids = tuple(slot.model_id for slot in config.slots)
+        self._max_pending_commands = max_pending_commands
+        self._max_commands_per_tick = max_commands_per_tick
+        self._state_lock = Lock()
+        self._accepting = False
+        self._commands: Queue[_AddRequestCmd | _QueryCmd] = Queue()
+        self._wakeup = Event()
+        self._ready = Event()
+        self._stop = Event()
+        self._init_error: BaseException | None = None
+        self._fatal_error: BaseException | None = None
+        self._runner: CoopOfflineRunner | None = None
+        self._thread: Thread | None = None
+        self._streams: dict[str, _StreamState] = {}
+
+    @property
+    def model_ids(self) -> tuple[str, ...]:
+        return self._model_ids
+
+    async def start(self) -> None:
+        """Initialize all slots on the owner thread and start stepping."""
+        if self._stop.is_set():
+            raise RuntimeError("AsyncCoopEngine is closed")
+        if self._thread is not None:
+            return
+        self._thread = Thread(
+            target=self._owner_loop, name="coop-engine-owner", daemon=False
+        )
+        self._thread.start()
+        await asyncio.to_thread(self._ready.wait)
+        if self._init_error is not None:
+            await self.aclose()
+            raise self._init_error
+
+    async def aclose(self) -> None:
+        """Stop the owner thread and release all GPU slots cleanly."""
+        self._stop.set()
+        self._wakeup.set()
+        thread = self._thread
+        if thread is not None:
+            await asyncio.to_thread(thread.join)
+            self._thread = None
+
+    async def __aenter__(self) -> AsyncCoopEngine:
+        await self.start()
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback) -> None:
+        await self.aclose()
+
+    def _enqueue(self, cmd: _AddRequestCmd | _QueryCmd) -> None:
+        with self._state_lock:
+            if not self._accepting:
+                if self._fatal_error is not None:
+                    raise RuntimeError(
+                        "AsyncCoopEngine has failed"
+                    ) from self._fatal_error
+                if self._stop.is_set():
+                    raise RuntimeError("AsyncCoopEngine is closed")
+                raise RuntimeError("AsyncCoopEngine is not started")
+            if self._commands.qsize() >= self._max_pending_commands:
+                raise CoopQueueFullError("AsyncCoopEngine command queue is full")
+            self._commands.put(cmd)
+        self._wakeup.set()
+
+    async def _run_query(self, fn: Callable[[CoopOfflineRunner], Any]) -> Any:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Any] = loop.create_future()
+        self._enqueue(_QueryCmd(fn=fn, loop=loop, future=future))
+        return await future
+
+    async def memory_ledger(self) -> MemoryLedgerSnapshot:
+        """Return the current KV cache budget and per-slot physical charges."""
+        return await self._run_query(lambda r: r.memory_ledger())
+
+    async def elastic_stats(self) -> ElasticStats:
+        """Return completed elastic cache maintenance statistics."""
+        return await self._run_query(lambda r: r.elastic_stats())
+
+    async def spatial_stats(self) -> SpatialStats:
+        """Return profiling-gated spatial co-execution state and counters."""
+        return await self._run_query(lambda r: r.spatial_stats())
+
+    async def drain_telemetry(self, *, wait: bool = False) -> list[StepTelemetry]:
+        """Return completed GPU step timings in submission order."""
+        return await self._run_query(lambda r: r.drain_telemetry(wait=wait))
+
+    async def render_chat(
+        self,
+        model_id: str,
+        messages: list[Any],
+        *,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        """Render chat messages using the target slot's tokenizer chat template."""
+
+        def _render(runner: CoopOfflineRunner) -> str:
+            if model_id not in runner._slots:
+                raise KeyError(f"Unknown model_id {model_id!r}")
+            tokenizer = runner._slots[model_id].input_processor.renderer.tokenizer
+            if tokenizer is not None and getattr(tokenizer, "chat_template", None):
+                rendered = tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                )
+                assert isinstance(rendered, str)
+                return rendered
+            lines = [
+                f"{msg.get('role', 'user')}: {msg.get('content', '')}"
+                for msg in messages
+            ]
+            if add_generation_prompt:
+                lines.append("assistant:")
+            return "\n".join(lines)
+
+        return await self._run_query(_render)
+
+    async def generate(
+        self,
+        model_id: str,
+        prompt: str | list[int] | TokensPrompt,
+        sampling_params: SamplingParams,
+        *,
+        request_id: str | None = None,
+    ) -> AsyncGenerator[RequestOutput, None]:
+        """Stream `RequestOutput` updates for one request on `model_id`."""
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[object] = asyncio.Queue()
+        admit_future: asyncio.Future[RequestHandle] = loop.create_future()
+        req_id = request_id or uuid4().hex
+        self._enqueue(
+            _AddRequestCmd(
+                model_id=model_id,
+                request_id=req_id,
+                prompt=prompt,
+                sampling_params=sampling_params,
+                stream=_StreamState(loop=loop, queue=queue),
+                admit_future=admit_future,
+            )
+        )
+        handle: RequestHandle | None = None
+        finished = False
+        try:
+            handle = await admit_future
+            while True:
+                item = await queue.get()
+                if item is _SENTINEL:
+                    break
+                if isinstance(item, BaseException):
+                    raise item
+                assert isinstance(item, RequestOutput)
+                if item.finished:
+                    finished = True
+                yield item
+                if finished:
+                    break
+        finally:
+            if not finished:
+                if (
+                    handle is None
+                    and admit_future.done()
+                    and not admit_future.cancelled()
+                ):
+                    with suppress(BaseException):
+                        handle = admit_future.result()
+                runner = self._runner
+                if (
+                    handle is not None
+                    and runner is not None
+                    and not self._stop.is_set()
+                ):
+                    runner.cancel(handle)
+                    self._wakeup.set()
+
+    def _owner_loop(self) -> None:
+        runner: CoopOfflineRunner | None = None
+        try:
+            runner = CoopOfflineRunner(self._config)
+            self._runner = runner
+            with self._state_lock:
+                self._accepting = True
+        except BaseException as error:
+            self._init_error = error
+            self._ready.set()
+            return
+
+        self._ready.set()
+        try:
+            while not self._stop.is_set():
+                self._wakeup.clear()
+                self._drain_commands(runner)
+                if runner.has_unfinished_requests():
+                    outputs = runner.step()
+                    self._dispatch_outputs(outputs)
+                elif not self._stop.is_set() and self._commands.empty():
+                    self._wakeup.wait(timeout=0.05)
+        except BaseException as error:
+            with self._state_lock:
+                self._fatal_error = error
+                self._accepting = False
+            logger.exception("AsyncCoopEngine owner loop failed")
+            self._fail_pending(error)
+        finally:
+            with self._state_lock:
+                self._accepting = False
+            self._fail_pending(RuntimeError("AsyncCoopEngine closed"))
+            self._runner = None
+            try:
+                runner.close()
+            except Exception:
+                logger.exception("Failed to close CoopOfflineRunner on shutdown")
+
+    def _drain_commands(self, runner: CoopOfflineRunner) -> None:
+        for _ in range(self._max_commands_per_tick):
+            try:
+                cmd = self._commands.get_nowait()
+            except Empty:
+                return
+            if isinstance(cmd, _AddRequestCmd):
+                try:
+                    handle = runner.add_request(
+                        cmd.model_id,
+                        cmd.request_id,
+                        cmd.prompt,
+                        cmd.sampling_params,
+                    )
+                except BaseException as error:
+                    cmd.stream.loop.call_soon_threadsafe(
+                        _set_future_exception, cmd.admit_future, error
+                    )
+                else:
+                    self._streams[handle.internal_request_id] = cmd.stream
+                    cmd.stream.loop.call_soon_threadsafe(
+                        _resolve_admit,
+                        cmd.admit_future,
+                        handle,
+                        runner,
+                        self._wakeup,
+                    )
+            else:
+                try:
+                    value = cmd.fn(runner)
+                except BaseException as error:
+                    cmd.loop.call_soon_threadsafe(
+                        _set_future_exception, cmd.future, error
+                    )
+                else:
+                    cmd.loop.call_soon_threadsafe(_set_future_result, cmd.future, value)
+
+    def _dispatch_outputs(self, outputs: list[CoopOutput]) -> None:
+        for item in outputs:
+            internal_id = item.handle.internal_request_id
+            state = self._streams.get(internal_id)
+            if state is None:
+                continue
+            if item.cancelled:
+                self._streams.pop(internal_id, None)
+                state.loop.call_soon_threadsafe(state.queue.put_nowait, _SENTINEL)
+                continue
+            if item.output.finished:
+                self._streams.pop(internal_id, None)
+            state.loop.call_soon_threadsafe(state.queue.put_nowait, item.output)
+
+    def _fail_pending(self, error: BaseException) -> None:
+        while True:
+            try:
+                cmd = self._commands.get_nowait()
+            except Empty:
+                break
+            if isinstance(cmd, _AddRequestCmd):
+                cmd.stream.loop.call_soon_threadsafe(
+                    _set_future_exception, cmd.admit_future, error
+                )
+            else:
+                cmd.loop.call_soon_threadsafe(_set_future_exception, cmd.future, error)
+        for state in list(self._streams.values()):
+            state.loop.call_soon_threadsafe(state.queue.put_nowait, error)
+        self._streams.clear()
+
+
+def _resolve_admit(
+    future: asyncio.Future[RequestHandle],
+    handle: RequestHandle,
+    runner: CoopOfflineRunner,
+    wakeup: Event,
+) -> None:
+    if not future.done():
+        future.set_result(handle)
+    else:
+        runner.cancel(handle)
+        wakeup.set()
+
+
+def _set_future_result(future: asyncio.Future[Any], value: Any) -> None:
+    if not future.done():
+        future.set_result(value)
+
+
+def _set_future_exception(future: asyncio.Future[Any], error: BaseException) -> None:
+    if not future.done():
+        future.set_exception(error)

@@ -119,18 +119,24 @@ class _VirtualBuffer:
         driver = self._driver
         driver.ensure_context(self.device_index)
         torch.accelerator.synchronize(self.device_index)
+        old_handles = self._handles
         kept: list[tuple[int, int, int]] = []
         freed_bytes = 0
-        for handle, offset, size in self._handles:
-            granule = offset // self.granularity
-            if granule not in keep_granules:
-                driver.unmap(self.base_ptr + offset, size)
-                driver.release(handle)
-                self._mapped_granules.discard(granule)
-                freed_bytes += size
-            else:
-                kept.append((handle, offset, size))
-        self._handles = kept
+        processed = 0
+        try:
+            for idx, (handle, offset, size) in enumerate(old_handles):
+                granule = offset // self.granularity
+                if granule not in keep_granules:
+                    driver.unmap(self.base_ptr + offset, size)
+                    self._mapped_granules.discard(granule)
+                    processed = idx + 1
+                    freed_bytes += size
+                    driver.release(handle)
+                else:
+                    kept.append((handle, offset, size))
+                    processed = idx + 1
+        finally:
+            self._handles = kept + old_handles[processed:]
         return freed_bytes
 
     def _run_bounds(self, first: int, last: int) -> tuple[int, int]:

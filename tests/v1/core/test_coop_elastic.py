@@ -238,3 +238,67 @@ def test_rebuild_fallback_preserves_peer_graph_and_generation(tiny_elastic_model
         (result,) = runner.run_until_complete()
         assert result.handle == handle_b
         assert len(result.output.outputs[0].token_ids) == 4
+
+
+def test_vmm_partial_unmap_failure_keeps_tail_pinned_and_fails_engine(
+    tiny_elastic_model,
+):
+    _skip_unless_vmm()
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    config = CoopConfig(
+        slots=tuple(
+            SlotSpec(
+                mid,
+                _slot_cfg(tiny_elastic_model),
+                max_queued_reqs=2,
+                static_cache_fraction=0.5,
+            )
+            for mid in ("a", "b")
+        ),
+        device_soft_limit_bytes=2 << 30,
+        safety_margin_bytes=128 << 20,
+        elastic_mode="shared_vmm",
+        elastic_backend="vmm",
+        active_shrink_headroom_blocks=1,
+    )
+    with CoopOfflineRunner(config) as runner:
+        controller = runner._engine._memory_controller
+        assert controller is not None
+        slot_a = runner._engine.slots["a"]
+        slot_b = runner._engine.slots["b"]
+        gate_a = slot_a.committed_block_gate
+        assert gate_a is not None
+        old_committed = gate_a.committed_blocks
+
+        # Put "b" into IDLE_RECLAIMED and consume budget on "a" so wake("b")
+        # must actively shrink "a".
+        controller.reclaim(slot_b)
+        controller.extend(slot_a)
+        runner.add_request("a", "live", [2, 3, 4], params)
+        runner.step()
+
+        buf_a = runner._engine._worker.slots["a"].model_runner.extensible_kv_cache
+        assert buf_a is not None
+        real_driver = buf_a.buffer._buffer._driver
+        calls = 0
+
+        class _FailSecondUnmap:
+            def __getattr__(self, name):
+                return getattr(real_driver, name)
+
+            def unmap(self, ptr: int, size: int) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("simulated unmap failure")
+                real_driver.unmap(ptr, size)
+
+        buf_a.buffer._buffer._driver = _FailSecondUnmap()
+        try:
+            with pytest.raises(RuntimeError, match="simulated unmap failure"):
+                runner.add_request("b", "wake", [2, 3], params)
+            # Tail blocks were NOT re-opened and the engine failed fast.
+            assert gate_a.committed_blocks < old_committed
+            assert runner._engine.failed is True
+        finally:
+            buf_a.buffer._buffer._driver = real_driver
