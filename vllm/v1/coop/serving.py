@@ -135,7 +135,7 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         elastic_backend=raw.get("elastic_backend", "auto"),
         reclaim_idle_after_ms=float(raw.get("reclaim_idle_after_ms", 0.0)),
         active_shrink_headroom_blocks=int(raw.get("active_shrink_headroom_blocks", 2)),
-        spatial_mode=raw.get("spatial_mode", "auto"),
+        spatial_mode=raw.get("spatial_mode", "off"),
         spatial_min_speedup_ratio=float(raw.get("spatial_min_speedup_ratio", 1.02)),
     )
 

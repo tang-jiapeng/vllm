@@ -204,7 +204,7 @@ class CoopMultiModelWorker:
         graph_reserve = 0
         for model_id, slot in self.slots.items():
             runner = slot.model_runner
-            with use_slot_context(slot.spec, slot.lane_id):
+            with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
                 layouts[model_id] = prepare_slot_cache_layout(
                     slot.spec, runner, prefer_block_compact=use_vmm
                 )
