@@ -264,6 +264,8 @@ class CoopEngineCore:
                     active_headroom_blocks=config.active_shrink_headroom_blocks,
                     rebalance_cooldown_ms=config.vmm_rebalance_cooldown_ms,
                     allow_tail_compaction=config.vmm_tail_compaction,
+                    weight_elasticity=config.weight_elasticity,
+                    offload_weights_after_ms=config.offload_weights_after_ms,
                 )
         except BaseException as error:
             self._fail(error)
@@ -370,10 +372,9 @@ class CoopEngineCore:
             )
         _validate_sampler_limits(params, len(tokens))
 
-        if (
-            self._memory_controller is not None
-            and self._worker.slots[model_id].memory.state is SlotState.IDLE_RECLAIMED
-        ):
+        if self._memory_controller is not None and self._worker.slots[
+            model_id
+        ].memory.state in (SlotState.IDLE_RECLAIMED, SlotState.WEIGHTS_OFFLOADED):
             try:
                 self._memory_controller.wake(
                     self.slots,

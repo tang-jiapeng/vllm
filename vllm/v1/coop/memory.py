@@ -77,6 +77,7 @@ class GlobalMemoryLedger:
                 f"safety_margin={safety_margin_bytes}"
             )
         self._slot_bytes: dict[str, int] = {}
+        self._offloaded_weight_bytes: dict[str, int] = {}
 
     @property
     def cache_budget(self) -> int:
@@ -120,6 +121,29 @@ class GlobalMemoryLedger:
                 f"from {current} bytes"
             )
         self._slot_bytes[model_id] = current - freed_bytes
+
+    def release_weight_bytes(self, model_id: str, freed_bytes: int) -> None:
+        """Credit offloaded idle model weights into the shared cache budget."""
+        if model_id in self._offloaded_weight_bytes:
+            raise ValueError(f"Coop slot {model_id!r} weights are already offloaded")
+        if freed_bytes < 0 or freed_bytes > self._non_cache_resident_bytes:
+            raise ValueError(
+                f"Coop slot {model_id!r} cannot release {freed_bytes} weight bytes"
+            )
+        self._offloaded_weight_bytes[model_id] = freed_bytes
+        self._non_cache_resident_bytes -= freed_bytes
+        self._cache_budget += freed_bytes
+
+    def reserve_weight_bytes(self, model_id: str) -> int:
+        """Reclaim shared budget when reloading a slot's offloaded weights."""
+        size_bytes = self._offloaded_weight_bytes.get(model_id)
+        if size_bytes is None:
+            raise ValueError(f"Coop slot {model_id!r} has no offloaded weight charge")
+        self._check_increment(model_id, size_bytes)
+        self._offloaded_weight_bytes.pop(model_id)
+        self._non_cache_resident_bytes += size_bytes
+        self._cache_budget -= size_bytes
+        return size_bytes
 
     def snapshot(self, memory: DeviceMemory | None = None) -> MemoryLedgerSnapshot:
         return MemoryLedgerSnapshot(
@@ -193,6 +217,8 @@ class VMMKVPoolController:
         active_headroom_blocks: int = 2,
         rebalance_cooldown_ms: float = 0.0,
         allow_tail_compaction: bool = False,
+        weight_elasticity: str = "resident",
+        offload_weights_after_ms: float = 0.0,
     ) -> None:
         assert worker.ledger is not None
         self.ledger = worker.ledger
@@ -200,6 +226,8 @@ class VMMKVPoolController:
         self._replace_scheduler = replace_scheduler
         self._idle_seconds = idle_after_ms / 1000
         self._rebalance_cooldown_s = rebalance_cooldown_ms / 1000
+        self._offload_weights_after_s = offload_weights_after_ms / 1000
+        self._weight_elasticity = weight_elasticity
         self._active_headroom_blocks = active_headroom_blocks
         backend = next(iter(worker.slots.values())).memory.backend
         self._allow_active_shrink = allow_active_shrink and backend == "vmm"
@@ -433,6 +461,30 @@ class VMMKVPoolController:
         mem.last_rebalance_monotonic = monotonic()
         return added
 
+    def offload_weights(self, slot: EngineModelSlot) -> int:
+        """Offload an IDLE_RECLAIMED slot's device weights to host memory."""
+        name = slot.spec.model_id
+        mem = self._memory(slot)
+        if mem.state is not SlotState.IDLE_RECLAIMED:
+            raise ValueError(
+                f"Coop slot {name!r} must be IDLE_RECLAIMED before weight offload"
+            )
+        if slot.scheduler.has_requests():
+            raise ValueError(f"Coop slot {name!r} still has requests")
+        start = monotonic()
+        freed = self._worker.offload_slot_weights(name)
+        self.ledger.release_weight_bytes(name, freed)
+        mem.transition(SlotState.WEIGHTS_OFFLOADED)
+        self.stats = replace(
+            self.stats,
+            weight_offload_count=self.stats.weight_offload_count + 1,
+            total_weight_offload_ms=(
+                self.stats.total_weight_offload_ms + (monotonic() - start) * 1000
+            ),
+            last_freed_bytes=freed,
+        )
+        return freed
+
     def rehydrate(
         self,
         slot: EngineModelSlot,
@@ -443,12 +495,14 @@ class VMMKVPoolController:
         start = monotonic()
         name = slot.spec.model_id
         mem = self._memory(slot)
+        was_offloaded = mem.state is SlotState.WEIGHTS_OFFLOADED
+        weight_bytes = mem.offloaded_weight_bytes if was_offloaded else 0
         if budget is None:
             budget = mem.initial_cache_bytes
         available = self.ledger.available_cache_bytes
-        if budget > available:
+        if budget + weight_bytes > available:
             raise ValueError(
-                f"Coop slot {name!r} needs {budget} cache bytes to wake, "
+                f"Coop slot {name!r} needs {budget + weight_bytes} bytes to wake, "
                 f"but only {available} bytes are available"
             )
         mem.transition(SlotState.REHYDRATING)
@@ -456,7 +510,20 @@ class VMMKVPoolController:
             slot.generation += 1
         limit = self.ledger.device_limit_bytes
         gate = slot.committed_block_gate
+        weights_restored = not was_offloaded
         try:
+            if was_offloaded:
+                w_start = monotonic()
+                self._worker.wake_slot_weights(name, limit)
+                self.ledger.reserve_weight_bytes(name)
+                weights_restored = True
+                self.stats = replace(
+                    self.stats,
+                    weight_wake_count=self.stats.weight_wake_count + 1,
+                    total_weight_wake_ms=(
+                        self.stats.total_weight_wake_ms + (monotonic() - w_start) * 1000
+                    ),
+                )
             if gate is None:
                 self._worker.rebuild_slot_cache(name, budget, limit)
                 self._replace_scheduler(slot)
@@ -468,13 +535,20 @@ class VMMKVPoolController:
                     min_blocks=mem.min_committed_blocks,
                 )
                 gate.resize(blocks)
+                if was_offloaded:
+                    self._worker.recapture_slot_graphs(name, limit)
         except BaseException:
             if mem.physical_cache_bytes:
                 self._worker.release_slot_cache(name)
-            mem.transition(SlotState.IDLE_RECLAIMED)
+            mem.transition(
+                SlotState.IDLE_RECLAIMED
+                if weights_restored
+                else SlotState.WEIGHTS_OFFLOADED
+            )
             raise
         self.ledger.reserve_slot(name, mem.physical_cache_bytes)
         mem.transition(SlotState.SERVING)
+        mem.idle_since_monotonic = None
         self.stats = replace(
             self.stats,
             rehydrate_count=self.stats.rehydrate_count + 1,
@@ -575,6 +649,11 @@ class VMMKVPoolController:
     ) -> None:
         name = slot.spec.model_id
         mem = self._memory(slot)
+        weight_bytes = (
+            mem.offloaded_weight_bytes
+            if mem.state is SlotState.WEIGHTS_OFFLOADED
+            else 0
+        )
         target = mem.initial_cache_bytes
         min_bytes = (
             self._worker.cache_bytes_for_blocks(name, mem.min_committed_blocks)
@@ -584,7 +663,7 @@ class VMMKVPoolController:
         donors = self._make_room(
             slots,
             slot,
-            target,
+            target + weight_bytes,
             now,
             respect_idle_delay=False,
             allow_partial=True,
@@ -592,14 +671,14 @@ class VMMKVPoolController:
         )
         assert donors is not None
         available = self.ledger.available_cache_bytes
-        if available < min_bytes:
+        if available < min_bytes + weight_bytes:
             for donor, freed in donors:
                 self.rehydrate(donor, freed, bump_generation=False)
             raise ValueError(
-                f"Coop slot {name!r} needs at least {min_bytes} cache bytes "
+                f"Coop slot {name!r} needs at least {min_bytes + weight_bytes} bytes "
                 f"to wake, but only {available} bytes are available"
             )
-        wake_budget = min(target, available)
+        wake_budget = min(target, available - weight_bytes)
         try:
             self.rehydrate(slot, wake_budget)
         except (RuntimeError, ValueError):
@@ -618,13 +697,26 @@ class VMMKVPoolController:
         for model_id, slot in slots.items():
             mem = self._memory(slot)
             if (
-                mem.state is not SlotState.SERVING
+                mem.state not in (SlotState.SERVING, SlotState.IDLE_RECLAIMED)
                 or slot.scheduler.has_requests()
                 or model_id in excluded
             ):
                 mem.idle_since_monotonic = None
             elif mem.idle_since_monotonic is None:
                 mem.idle_since_monotonic = now
+
+        if self._weight_elasticity == "sleep_cpu":
+            for model_id, slot in slots.items():
+                mem = self._memory(slot)
+                if (
+                    mem.state is SlotState.IDLE_RECLAIMED
+                    and model_id not in excluded
+                    and not slot.scheduler.has_requests()
+                    and mem.idle_since_monotonic is not None
+                    and (now - mem.idle_since_monotonic)
+                    >= self._offload_weights_after_s
+                ):
+                    self.offload_weights(slot)
 
         for model_id, slot in slots.items():
             gate = slot.committed_block_gate

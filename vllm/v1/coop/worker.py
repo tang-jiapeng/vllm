@@ -93,6 +93,8 @@ class CoopMultiModelWorker:
         self._cache_layouts: dict[
             str, tuple[dict[str, KVCacheLayerConfig], list[KVCacheGroup]]
         ] = {}
+        self._offloaded_weights: dict[str, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        self._cleanup.callback(self._offloaded_weights.clear)
         try:
             if (
                 torch.distributed.is_initialized()
@@ -607,6 +609,80 @@ class CoopMultiModelWorker:
                     )
             if req_block_updates:
                 runner.block_tables.apply_staged_writes()
+
+    def offload_slot_weights(self, model_id: str) -> int:
+        """Offload a reclaimed slot's GPU parameters and buffers to host memory."""
+        if model_id in self._offloaded_weights:
+            raise ValueError(f"Coop slot {model_id!r} weights are already offloaded")
+        slot = self.slots[model_id]
+        runner = slot.model_runner
+        stream = self._slot_stream(slot)
+        if slot.last_step_end_event is not None:
+            slot.last_step_end_event.synchronize()
+        stream.synchronize()
+        with use_slot_context(slot.spec, slot.lane_id), stream:
+            if runner.cudagraph_manager is not None and slot.graph_captured:
+                runner.cudagraph_manager.release_graphs()
+                current_workspace_manager().unlock_lane(slot.lane_id)
+                slot.graph_captured = False
+                slot.captured_decode_max_reqs = 0
+                slot.graph_capture_bytes = 0
+                slot.graph_capture_seconds = 0.0
+
+            backups: list[tuple[torch.Tensor, torch.Tensor]] = []
+            seen_ptrs: set[int] = set()
+            freed_bytes = 0
+            for tensor in (
+                *runner.model.parameters(),
+                *runner.model.buffers(),
+            ):
+                if tensor.device.type != self.device.type or tensor.numel() == 0:
+                    continue
+                ptr = tensor.untyped_storage().data_ptr()
+                if ptr not in seen_ptrs:
+                    seen_ptrs.add(ptr)
+                    freed_bytes += tensor.untyped_storage().nbytes()
+                cpu_copy = tensor.data.detach().to("cpu", non_blocking=False)
+                backups.append((tensor, cpu_copy))
+                tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)
+            self._offloaded_weights[model_id] = backups
+            slot.memory.offloaded_weight_bytes = freed_bytes
+            torch.accelerator.empty_cache()
+        return freed_bytes
+
+    def wake_slot_weights(self, model_id: str, limit: int) -> int:
+        """Restore a slot's offloaded weights back onto the GPU."""
+        backups = self._offloaded_weights.get(model_id)
+        if backups is None:
+            raise ValueError(f"Coop slot {model_id!r} weights are not offloaded")
+        slot = self.slots[model_id]
+        stream = self._slot_stream(slot)
+        restored_bytes = slot.memory.offloaded_weight_bytes
+        with use_slot_context(slot.spec, slot.lane_id), stream:
+            restored: list[torch.Tensor] = []
+            try:
+                for tensor, cpu_copy in backups:
+                    tensor.data = cpu_copy.to(self.device, non_blocking=False)
+                    restored.append(tensor)
+            except BaseException:
+                for tensor in restored:
+                    tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)
+                torch.accelerator.empty_cache()
+                raise
+            self._offloaded_weights.pop(model_id)
+            slot.memory.offloaded_weight_bytes = 0
+            self._check_memory_limit(f"wake weights {model_id!r}", limit)
+        return restored_bytes
+
+    def recapture_slot_graphs(self, model_id: str, limit: int) -> None:
+        """Recapture CUDA/HIP Graphs for a slot after reloading offloaded weights."""
+        slot = self.slots[model_id]
+        compilation = slot.spec.vllm_config.compilation_config
+        if (
+            compilation.cudagraph_mode != CUDAGraphMode.NONE
+            or compilation.cudagraph_mm_encoder
+        ) and not slot.graph_captured:
+            self._capture_slot_graphs(slot, limit)
 
     def rebuild_slot_cache(self, model_id: str, budget: int, limit: int) -> None:
         slot = self.slots[model_id]
