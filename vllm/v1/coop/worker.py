@@ -432,14 +432,17 @@ class CoopMultiModelWorker:
             stream_d = self._slot_stream(decode_slot)
             prefill_tokens = min(256, prefill_slot.model_runner.max_num_tokens)
             decode_tokens = 1
-            # On a shared global Graph pool, _dummy_run(prefill_tokens) would
-            # dispatch a 1-token-per-req Decode Graph if prefill_tokens <=
-            # max_num_reqs; refuse concurrent probing in that case.
+            # On a shared global Graph pool, refuse concurrent probing whenever
+            # prefill_slot may replay a Graph (Piecewise/Full mode or 1-token-
+            # per-req Decode Graph when prefill_tokens <= max_num_reqs).
             if (
                 self.graph_pool_mode == "shared"
                 and prefill_slot.graph_captured
                 and decode_slot.graph_captured
-                and prefill_tokens <= prefill_slot.model_runner.max_num_reqs
+                and (
+                    prefill_slot.has_piecewise_graphs
+                    or prefill_tokens <= prefill_slot.model_runner.max_num_reqs
+                )
             ):
                 return 1.0, 1.0
 
@@ -716,21 +719,33 @@ class CoopMultiModelWorker:
                 slot.graph_capture_seconds = 0.0
                 slot.memory.needs_graph_recapture = True
 
-            backups: list[tuple[torch.Tensor, torch.Tensor]] = []
-            seen_ptrs: set[int] = set()
-            freed_bytes = 0
-            for tensor in (
-                *runner.model.parameters(),
-                *runner.model.buffers(),
-            ):
-                if tensor.device.type != self.device.type or tensor.numel() == 0:
-                    continue
+            # Only offload tensors that exclusively own their full storage (not
+            # shared with peer slots, not aliased within the model, and not a
+            # partial slice/view) so wake_slot_weights preserves aliasing and
+            # exact byte accounting.
+            slot_tensors = [
+                t
+                for t in (*runner.model.parameters(), *runner.model.buffers())
+                if t.device.type == self.device.type and t.numel() > 0
+            ]
+            local_ptr_counts: dict[int, int] = {}
+            for tensor in slot_tensors:
                 ptr = tensor.untyped_storage().data_ptr()
-                if ptr in peer_ptrs:
+                local_ptr_counts[ptr] = local_ptr_counts.get(ptr, 0) + 1
+
+            backups: list[tuple[torch.Tensor, torch.Tensor]] = []
+            freed_bytes = 0
+            for tensor in slot_tensors:
+                storage = tensor.untyped_storage()
+                ptr = storage.data_ptr()
+                if (
+                    ptr in peer_ptrs
+                    or local_ptr_counts[ptr] > 1
+                    or tensor.storage_offset() != 0
+                    or tensor.nbytes != storage.nbytes()
+                ):
                     continue
-                if ptr not in seen_ptrs:
-                    seen_ptrs.add(ptr)
-                    freed_bytes += tensor.untyped_storage().nbytes()
+                freed_bytes += storage.nbytes()
                 cpu_copy = tensor.data.detach().to("cpu", non_blocking=False)
                 backups.append((tensor, cpu_copy))
                 tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)

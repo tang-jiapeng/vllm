@@ -606,13 +606,16 @@ class VMMKVPoolController:
         )
 
         reclaimed_idle: list[tuple[EngineModelSlot, int]] = []
+        reclaimed_ids: set[str] = set()
         for donor in idle_donors:
             freed = self.reclaim(donor)
             reclaimed_idle.append((donor, freed))
+            reclaimed_ids.add(donor.spec.model_id)
             remaining -= freed
             if remaining <= 0:
                 return reclaimed_idle
 
+        offloaded_only: list[EngineModelSlot] = []
         if remaining > 0 and self._weight_elasticity == "sleep_cpu":
             weight_donors = sorted(
                 (
@@ -627,6 +630,8 @@ class VMMKVPoolController:
             )
             for donor in weight_donors:
                 freed = self.offload_weights(donor)
+                if donor.spec.model_id not in reclaimed_ids:
+                    offloaded_only.append(donor)
                 remaining -= freed
                 if remaining <= 0:
                     return reclaimed_idle
@@ -666,6 +671,19 @@ class VMMKVPoolController:
         if remaining > 0 and not allow_partial:
             for donor, freed in reclaimed_idle:
                 self.rehydrate(donor, freed, bump_generation=False)
+            for donor in offloaded_only:
+                d_name = donor.spec.model_id
+                d_mem = self._memory(donor)
+                d_mem.transition(SlotState.REHYDRATING)
+                try:
+                    self._worker.wake_slot_weights(
+                        d_name, self.ledger.device_limit_bytes
+                    )
+                    self.ledger.reserve_weight_bytes(d_name)
+                except BaseException:
+                    d_mem.transition(SlotState.WEIGHTS_OFFLOADED)
+                    raise
+                d_mem.transition(SlotState.IDLE_RECLAIMED)
             return None
         return reclaimed_idle
 

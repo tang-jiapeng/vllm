@@ -377,6 +377,23 @@ def test_coop_pipeline_rejects_incomplete_or_aborted_stage():
 
 
 @pytest.mark.cpu_test
+def test_load_coop_config_validates_cudagraph_mode(tmp_path):
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text(
+        """
+device_soft_limit_gib: 8
+slots:
+  - model_id: a
+    model: dummy
+    torch_compile: true
+    cudagraph_mode: not_a_real_mode
+"""
+    )
+    with pytest.raises(ValueError, match="unknown cudagraph_mode"):
+        load_coop_config(bad_yaml)
+
+
+@pytest.mark.cpu_test
 def test_async_coop_engine_cancels_resolved_admit_and_enforces_backpressure():
     class _FakeSlot:
         model_id = "a"

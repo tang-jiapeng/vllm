@@ -138,17 +138,42 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         use_compile = bool(entry.get("torch_compile", False))
         use_encoder_graph = bool(entry.get("cudagraph_mm_encoder", False))
         cg_mode_name = entry.get("cudagraph_mode")
+        parsed_cg_mode: CUDAGraphMode | None = None
+        if cg_mode_name is not None:
+            if not isinstance(cg_mode_name, str):
+                raise ValueError(
+                    f"Slot {model_id!r}: cudagraph_mode must be a string, got "
+                    f"{type(cg_mode_name).__name__}"
+                )
+            try:
+                parsed_cg_mode = CUDAGraphMode[cg_mode_name.upper()]
+            except KeyError as exc:
+                raise ValueError(
+                    f"Slot {model_id!r}: unknown cudagraph_mode {cg_mode_name!r}"
+                ) from exc
         if use_compile:
             engine_kwargs["enforce_eager"] = False
-            resolved_cg = (
-                CUDAGraphMode[cg_mode_name.upper()]
-                if isinstance(cg_mode_name, str)
-                else CUDAGraphMode.FULL_AND_PIECEWISE
-            )
             compilation = CompilationConfig(
                 mode=CompilationMode.VLLM_COMPILE,
-                cudagraph_mode=resolved_cg,
+                cudagraph_mode=(
+                    parsed_cg_mode
+                    if parsed_cg_mode is not None
+                    else CUDAGraphMode.FULL_AND_PIECEWISE
+                ),
                 cudagraph_mm_encoder=use_encoder_graph,
+            )
+        elif parsed_cg_mode is not None:
+            engine_kwargs["enforce_eager"] = parsed_cg_mode == CUDAGraphMode.NONE
+            max_seqs = int(engine_kwargs["max_num_seqs"])
+            compilation = CompilationConfig(
+                mode=CompilationMode.NONE,
+                cudagraph_mode=parsed_cg_mode,
+                cudagraph_mm_encoder=use_encoder_graph,
+                decode_cudagraph_capture_request_sizes=(
+                    list(range(1, max_seqs + 1))
+                    if parsed_cg_mode == CUDAGraphMode.FULL_DECODE_ONLY
+                    else None
+                ),
             )
         elif use_graph:
             engine_kwargs["enforce_eager"] = False

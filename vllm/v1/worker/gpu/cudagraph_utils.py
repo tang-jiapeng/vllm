@@ -639,6 +639,8 @@ class CudaGraphManager:
                 runtime_mode=CUDAGraphMode.PIECEWISE,
                 key_fn=key_fn,
             )
+            if self.pool is not None:
+                self.breakable_cg_runner.graph_pool = self.pool
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         if not self.use_breakable_cg:
@@ -1117,10 +1119,21 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
             compilation_counter.num_gpu_runner_capture_triggers = saved_capture_triggers
-            for wrapper in all_wrappers:
+            platform_cls._global_graph_pool = saved_global_pool
+            # Re-scan wrappers so any CUDAGraphWrapper created lazily during
+            # profiling is also cleared and detached from throwaway_pool.
+            post_wrappers: list[CUDAGraphWrapper | BreakableCUDAGraphWrapper] = [
+                *CUDAGraphWrapper._all_instances,
+                *BreakableCUDAGraphWrapper._all_instances,
+            ]
+            for wrapper in post_wrappers:
+                if wrapper.vllm_config is not runner.vllm_config:
+                    continue
                 wrapper.clear_graphs()
                 if id(wrapper) in original_pools:
                     wrapper.graph_pool = original_pools[id(wrapper)]
+                elif wrapper.graph_pool == throwaway_pool:
+                    wrapper.graph_pool = current_platform.get_global_graph_pool()
             # Drop the speculator's cudagraph managers; the real
             # initialize_kv_cache re-creates them. Their profiling graphs
             # release the throwaway pool here rather than after the real init.
