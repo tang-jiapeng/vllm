@@ -168,7 +168,7 @@ def test_coop_rejects_different_gpu_selections(make_config):
         ),
         ("model_config", "original_max_model_len", -1, "fixed positive max_model_len"),
         ("scheduler_config", "async_scheduling", True, "native synchronous scheduler"),
-        ("cache_config", "enable_prefix_caching", True, "prefix caching disabled"),
+        ("cache_config", "enable_extensible_kv_cache", True, "VMM KV caches"),
         (
             "cache_config",
             "kv_cache_memory_bytes",

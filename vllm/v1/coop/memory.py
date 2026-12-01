@@ -141,9 +141,15 @@ class ElasticStats:
     reclaim_count: int = 0
     rehydrate_count: int = 0
     active_shrink_count: int = 0
+    compaction_count: int = 0
+    compacted_blocks: int = 0
+    weight_offload_count: int = 0
+    weight_wake_count: int = 0
     total_reclaim_ms: float = 0.0
     total_rehydrate_ms: float = 0.0
     total_active_shrink_ms: float = 0.0
+    total_weight_offload_ms: float = 0.0
+    total_weight_wake_ms: float = 0.0
     last_freed_bytes: int = 0
 
 

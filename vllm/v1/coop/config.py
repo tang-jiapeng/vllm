@@ -22,6 +22,8 @@ class SlotSpec:
     """Maximum number of admitted requests, including running requests."""
     static_cache_fraction: float | None = Field(default=None, gt=0, le=1)
     """Share of the startup cache budget. Unspecified slots split the remainder."""
+    min_kv_fraction: float | None = Field(default=None, ge=0, le=1)
+    """Minimum share of the total KV budget protected from active VMM shrinking."""
     gpu_time_weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     """Relative GPU-time share used by `scheduling_policy='gpu_time_drr'`."""
     stream_priority: int = Field(default=0, ge=-1, le=0)
@@ -69,6 +71,14 @@ class CoopConfig:
     """CUDA/HIP Graph memory pool sharing (`shared` global or `per_slot` isolated)."""
     peer_aware_chunk_tokens: int | None = Field(default=None, gt=0)
     """Optional total scheduled token cap per step when a peer slot is decoding."""
+    vmm_rebalance_cooldown_ms: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    """Minimum milliseconds before shrinking a slot that was just rebalanced."""
+    vmm_tail_compaction: bool = Field(default=False)
+    """Relocate stray live tail blocks into low free blocks before VMM shrink."""
+    weight_elasticity: Literal["resident", "sleep_cpu"] = Field(default="resident")
+    """Idle model weight residency (`resident` or CPU-offloaded `sleep_cpu`)."""
+    offload_weights_after_ms: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    """Idle time in milliseconds after KV reclaim before offloading slot weights."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:
@@ -102,6 +112,25 @@ class CoopConfig:
             raise ValueError("static_cache_fraction values must sum to at most 1")
         if assigned_fraction == 1 and len(fractions) < len(self.slots):
             raise ValueError("No cache budget remains for slots without a fraction")
+        min_fractions = [
+            slot.min_kv_fraction
+            for slot in self.slots
+            if slot.min_kv_fraction is not None
+        ]
+        if fsum(min_fractions) > 1:
+            raise ValueError("min_kv_fraction values must sum to at most 1")
+        if self.weight_elasticity != "resident" and self.elastic_mode == "static":
+            raise ValueError("weight_elasticity requires elastic_mode != 'static'")
+
+        prefix_algos = {
+            slot.vllm_config.cache_config.prefix_caching_hash_algo
+            for slot in self.slots
+            if slot.vllm_config.cache_config.enable_prefix_caching
+        }
+        if len(prefix_algos) > 1:
+            raise ValueError(
+                "Coop slots with prefix caching must agree on prefix_caching_hash_algo"
+            )
 
         first = self.slots[0].vllm_config
         model_ids: set[str] = set()
@@ -205,8 +234,11 @@ def _unsupported_configuration(cfg: VllmConfig) -> str | None:
         and scheduler.max_num_scheduled_tokens > scheduler.max_num_batched_tokens
     ):
         return "max_num_scheduled_tokens must not exceed max_num_batched_tokens"
-    if cache.enable_prefix_caching or cache.enable_extensible_kv_cache:
-        return "Coop requires static KV caches with prefix caching disabled"
+    if cache.enable_extensible_kv_cache:
+        return (
+            "Coop manages VMM KV caches directly; leave "
+            "enable_extensible_kv_cache=False"
+        )
     if (
         cache.kv_cache_memory_bytes is not None
         or cache.num_gpu_blocks_override is not None

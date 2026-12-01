@@ -71,6 +71,10 @@ class CommittedBlockGate:
             tail = self._pool.blocks[committed_blocks:old]
             if any(block.ref_cnt for block in tail):
                 raise ValueError("Cannot hide KV cache blocks that are in use")
+            # Evict any cached-only prefix entries before hiding tail blocks
+            # so prefix matching never hits unmapped VMM pages.
+            for block in tail:
+                self._pool._maybe_evict_cached_block(block)
             self._pool.touch(tail)
         elif committed_blocks > old:
             released = self._pool.blocks[old:committed_blocks]

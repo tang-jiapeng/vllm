@@ -9,12 +9,14 @@ from dataclasses import replace as dataclass_replace
 from threading import Lock, get_ident
 from time import monotonic, sleep
 from traceback import clear_frames
+from typing import Any
 
 from msgspec.structs import replace
 
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams, SamplingType
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.kv_cache import CommittedBlockGate
 from vllm.v1.coop.memory import (
@@ -31,7 +33,11 @@ from vllm.v1.coop.slot import (
 )
 from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
-from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import (
+    get_request_block_hasher,
+    init_none_hash,
+    resolve_kv_cache_block_sizes,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
@@ -239,12 +245,15 @@ class CoopEngineCore:
             self._cleanup.callback(self.slots.clear)
             self._cleanup.callback(self._shutdown_schedulers)
             for worker_slot in self._worker.slots.values():
-                scheduler, gate, manager = self._build_scheduler(worker_slot)
+                scheduler, gate, manager, block_hasher = self._build_scheduler(
+                    worker_slot
+                )
                 self.slots[worker_slot.spec.model_id] = EngineModelSlot(
                     worker_slot.spec,
                     scheduler,
                     committed_block_gate=gate,
                     structured_output_manager=manager,
+                    block_hasher=block_hasher,
                 )
             if config.elastic_mode != "static":
                 self._memory_controller = VMMKVPoolController(
@@ -260,7 +269,7 @@ class CoopEngineCore:
 
     def _build_scheduler(
         self, worker_slot: WorkerModelSlot
-    ) -> tuple[Scheduler, CommittedBlockGate | None, StructuredOutputManager]:
+    ) -> tuple[Scheduler, CommittedBlockGate | None, StructuredOutputManager, Any]:
         spec = worker_slot.spec
         cfg = spec.vllm_config
         cache = worker_slot.scheduler_kv_cache_config
@@ -270,6 +279,13 @@ class CoopEngineCore:
                 cfg.scheduler_config.enable_chunked_prefill = False
             manager = StructuredOutputManager(cfg)
             block_size, hash_block_size = resolve_kv_cache_block_sizes(cache, cfg)
+            block_hasher = None
+            if cfg.cache_config.enable_prefix_caching:
+                hash_fn = get_hash_fn_by_name(cfg.cache_config.prefix_caching_hash_algo)
+                init_none_hash(hash_fn)
+                block_hasher = get_request_block_hasher(
+                    hash_block_size, hash_fn, cfg.num_hash_lookahead_tokens
+                )
             scheduler = Scheduler(
                 cfg,
                 cache,
@@ -284,7 +300,7 @@ class CoopEngineCore:
                     scheduler.kv_cache_manager.block_pool,
                     extensible.num_committed_blocks,
                 )
-        return scheduler, gate, manager
+        return scheduler, gate, manager, block_hasher
 
     def _replace_scheduler(self, slot: EngineModelSlot) -> None:
         slot.scheduler.shutdown()
@@ -295,6 +311,7 @@ class CoopEngineCore:
             slot.scheduler,
             slot.committed_block_gate,
             slot.structured_output_manager,
+            slot.block_hasher,
         ) = self._build_scheduler(worker_slot)
 
     def _shutdown_schedulers(self) -> None:
@@ -377,7 +394,7 @@ class CoopEngineCore:
         try:
             native_request = Request.from_engine_core_request(
                 replace(request, request_id=handle.internal_request_id),
-                block_hasher=None,
+                block_hasher=slot.block_hasher,
             )
         except BaseException:
             self._retire(handle.internal_request_id)
