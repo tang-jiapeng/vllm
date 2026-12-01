@@ -494,3 +494,124 @@ def test_coop_engine_enforces_owner_thread_and_recovers_after_failed_init(
         (result,) = runner.run_until_complete()
         assert result.handle == handle
         assert result.output.finished
+
+
+@pytest.mark.cpu_test
+def test_coop_out_of_order_completion_drr_and_peer_chunking():
+    from types import SimpleNamespace
+
+    from vllm.v1.coop.engine_core import _PendingSlotStep
+    from vllm.v1.coop.telemetry import SpatialStats
+    from vllm.v1.outputs import AsyncModelRunnerOutput
+
+    class _FakeEvent:
+        def __init__(self, ready: bool) -> None:
+            self.ready = ready
+            self.synced = 0
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.synced += 1
+            self.ready = True
+
+    class _FakeAsyncOut(AsyncModelRunnerOutput):
+        def __init__(self, ready: bool) -> None:
+            self.copy_event = _FakeEvent(ready)
+
+        def get_output(self):
+            return SimpleNamespace()
+
+        def get_kv_connector_output(self):
+            return None
+
+    class _FakeSched:
+        def __init__(self, *, decoding: bool, budget: int = 512) -> None:
+            self.scheduler_config = SimpleNamespace(enable_chunked_prefill=True)
+            self.max_num_scheduled_tokens = budget
+            self.waiting = [] if decoding else [SimpleNamespace()]
+            self.running = (
+                [SimpleNamespace(num_computed_tokens=10, num_prompt_tokens=8)]
+                if decoding
+                else []
+            )
+            self.seen_budgets: list[int] = []
+            self.zero_on_clamp = False
+
+        def has_requests(self) -> bool:
+            return True
+
+        def schedule(self):
+            self.seen_budgets.append(self.max_num_scheduled_tokens)
+            tokens = (
+                0
+                if self.zero_on_clamp and self.max_num_scheduled_tokens < 512
+                else self.max_num_scheduled_tokens
+            )
+            return SimpleNamespace(total_num_scheduled_tokens=tokens)
+
+    engine = CoopEngineCore.__new__(CoopEngineCore)
+    slow_sched = _FakeSched(decoding=False)
+    fast_sched = _FakeSched(decoding=True)
+    slow_slot = SimpleNamespace(
+        spec=SimpleNamespace(model_id="slow", gpu_time_weight=1.0),
+        scheduler=slow_sched,
+    )
+    fast_slot = SimpleNamespace(
+        spec=SimpleNamespace(model_id="fast", gpu_time_weight=1.0),
+        scheduler=fast_sched,
+    )
+    engine.slots = {"slow": slow_slot, "fast": fast_slot}  # type: ignore[dict-item]
+    engine._slot_order = ("slow", "fast")
+    engine._next_slot_index = 0
+    engine._scheduling_policy = "gpu_time_drr"
+    engine._peer_aware_chunk_tokens = 64
+    engine._in_flight = {}
+    engine._in_flight_models = set()
+    engine._out_of_order_completions = 0
+    engine._ewma_decode_ms = {"slow": 50.0, "fast": 10.0}
+    engine._ewma_prefill_ms = {"slow": 500.0, "fast": 100.0}
+    engine._deficit_ms = {"slow": 0.0, "fast": 0.0}
+    engine._worker = SimpleNamespace(
+        spatial_stats=SpatialStats(configured_mode="complementary", enabled=True)
+    )
+
+    # 1. Out-of-order ready-first pop avoids synchronizing the unready slow slot.
+    slow_out = _FakeAsyncOut(ready=False)
+    fast_out = _FakeAsyncOut(ready=True)
+    dummy_sched_out = SimpleNamespace(total_num_scheduled_tokens=1)
+    engine._in_flight["slow"] = _PendingSlotStep(
+        "slow", slow_slot, dummy_sched_out, slow_out, 0, launch_order=0, expected_ms=500
+    )  # type: ignore[arg-type]
+    engine._in_flight["fast"] = _PendingSlotStep(
+        "fast", fast_slot, dummy_sched_out, fast_out, 0, launch_order=1, expected_ms=10
+    )  # type: ignore[arg-type]
+    engine._in_flight_models = {"slow", "fast"}
+    popped = engine._pop_ready_or_wait()
+    assert popped.model_id == "fast"
+    assert slow_out.copy_event.synced == 0
+    assert engine._out_of_order_completions == 1
+
+    # 2. GPU-time DRR dispatches fast (10 ms) more often than slow (50 ms).
+    engine._in_flight.clear()
+    engine._in_flight_models.clear()
+    counts = {"slow": 0, "fast": 0}
+    for _ in range(12):
+        picked = engine._pick_next_slot()
+        assert picked is not None
+        mid = picked.spec.model_id
+        counts[mid] += 1
+        engine._deficit_ms[mid] -= engine._ewma_decode_ms[mid]
+    assert counts["fast"] >= 8 and counts["slow"] >= 1
+
+    # 3. peer_aware_chunk_tokens clamps prefill while peer decodes and restores.
+    out_clamped = engine._schedule_slot("slow", slow_sched)  # type: ignore[arg-type]
+    assert out_clamped.total_num_scheduled_tokens == 64
+    assert slow_sched.max_num_scheduled_tokens == 512
+
+    # Atomic fallback to full budget if clamped schedule returns 0 tokens.
+    slow_sched.zero_on_clamp = True
+    out_fallback = engine._schedule_slot("slow", slow_sched)  # type: ignore[arg-type]
+    assert out_fallback.total_num_scheduled_tokens == 512
+    assert slow_sched.max_num_scheduled_tokens == 512

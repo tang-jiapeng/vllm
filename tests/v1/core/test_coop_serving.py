@@ -301,3 +301,52 @@ def test_async_coop_engine_cancels_resolved_admit_and_enforces_backpressure():
             await anext(engine.generate("a", "after", params))
 
     asyncio.run(run())
+
+
+@pytest.mark.cpu_test
+def test_async_coop_engine_renders_chat_off_owner_thread_and_accepts_mm_schema():
+    from types import SimpleNamespace
+
+    from vllm.v1.coop.serving import _ChatCompletionRequest
+
+    class _FakeSlot:
+        model_id = "vlm"
+
+    class _FakeConfig:
+        slots = (_FakeSlot(),)
+
+    class _FakeRenderer:
+        tokenizer = None
+
+        def render_chat(self, conversations, chat_params):
+            return conversations, [{"type": "multimodal", "prompt_token_ids": [1, 2]}]
+
+    async def run() -> None:
+        engine = AsyncCoopEngine(_FakeConfig())  # type: ignore[arg-type]
+        engine._renderers = {
+            "vlm": (_FakeRenderer(), SimpleNamespace(supports_multimodal_inputs=True))
+        }
+        engine._accepting = True
+
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AA=="},
+                    },
+                    {"type": "text", "text": "describe"},
+                ],
+            }
+        ]
+        # Verify OpenAI multimodal schema validation accepts content arrays.
+        parsed = _ChatCompletionRequest(model="vlm", messages=messages)
+        assert isinstance(parsed.messages[0].content, list)
+
+        rendered = await engine.render_chat("vlm", messages)
+        assert isinstance(rendered, dict) and rendered["type"] == "multimodal"
+        # Rendering never enters the owner-thread command queue.
+        assert engine._commands.empty()
+
+    asyncio.run(run())

@@ -224,6 +224,49 @@ def test_coop_accepts_per_slot_decode_graph_and_async_pipeline(make_config):
         )
 
 
+@pytest.mark.cpu_test
+def test_coop_validates_rfc2_execution_and_multimodal_options(make_config):
+    from vllm.config import MultiModalConfig
+
+    mm_cfg = make_config()
+    mm_cfg.model_config.multimodal_config = MultiModalConfig(
+        language_model_only=False, enable_mm_embeds=False
+    )
+    mm_cfg.compilation_config.cudagraph_mm_encoder = True
+
+    with pytest.raises(ValueError, match="cudagraph_mm_encoder"):
+        CoopConfig(
+            (SlotSpec("a", mm_cfg),),
+            device_soft_limit_bytes=8 << 30,
+            graph_pool_mode="shared",
+        )
+
+    ok = CoopConfig(
+        (
+            SlotSpec(
+                "a",
+                mm_cfg,
+                gpu_time_weight=2.0,
+                stream_priority=-1,
+            ),
+        ),
+        device_soft_limit_bytes=8 << 30,
+        scheduling_policy="gpu_time_drr",
+        graph_pool_mode="per_slot",
+        peer_aware_chunk_tokens=128,
+    )
+    assert ok.scheduling_policy == "gpu_time_drr"
+    assert ok.graph_pool_mode == "per_slot"
+    assert ok.peer_aware_chunk_tokens == 128
+
+    embeds_cfg = make_config()
+    embeds_cfg.model_config.multimodal_config = MultiModalConfig(
+        language_model_only=False, enable_mm_embeds=True
+    )
+    with pytest.raises(ValueError, match="precomputed multimodal embeddings"):
+        CoopConfig((SlotSpec("a", embeds_cfg),), 8 << 30)
+
+
 @pytest.mark.parametrize(
     ("second_fraction", "error"), [(None, "remains"), (0.5, "sum")]
 )
