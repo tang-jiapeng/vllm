@@ -39,12 +39,17 @@ class _VirtualBuffer:
     """
 
     def __init__(
-        self, max_bytes: int, device_index: int, export_handle_types: int = 0
+        self,
+        max_bytes: int,
+        device_index: int,
+        export_handle_types: int = 0,
+        per_granule: bool = False,
     ) -> None:
         self._driver = get_vmm_driver()
         self._driver.ensure_context(device_index)
         self.device_index = device_index
         self.export_handle_types = export_handle_types
+        self._per_granule = per_granule
 
         self.granularity: int = granule_size(device_index)
         self.reserved_size: int = _round_up(max(max_bytes, 1), self.granularity)
@@ -81,15 +86,52 @@ class _VirtualBuffer:
             if unmapped and run_start is None:
                 run_start = g
             elif not unmapped and run_start is not None:
-                self._map_chunk_at(
-                    run_start * self.granularity, (g - run_start) * self.granularity
-                )
-                # Grant before recording the run as mapped: a failure in a
-                # later run must not leave these granules mapped but
-                # inaccessible, since later commits would skip them.
-                self._grant_access(*self._run_bounds(run_start, g))
-                self._mapped_granules.update(range(run_start, g))
+                if self._per_granule:
+                    mapped = run_start
+                    try:
+                        for idx in range(run_start, g):
+                            self._map_chunk_at(idx * self.granularity, self.granularity)
+                            mapped = idx + 1
+                    finally:
+                        if mapped > run_start:
+                            self._grant_access(*self._run_bounds(run_start, mapped))
+                            self._mapped_granules.update(range(run_start, mapped))
+                else:
+                    self._map_chunk_at(
+                        run_start * self.granularity, (g - run_start) * self.granularity
+                    )
+                    # Grant before recording the run as mapped: a failure in a
+                    # later run must not leave these granules mapped but
+                    # inaccessible, since later commits would skip them.
+                    self._grant_access(*self._run_bounds(run_start, g))
+                    self._mapped_granules.update(range(run_start, g))
                 run_start = None
+
+    def uncommit_except(self, keep_granules: set[int]) -> int:
+        """Unmap and release physical granules outside `keep_granules`."""
+        if not self._per_granule:
+            raise RuntimeError("Partial uncommit requires a per-granule buffer.")
+        if all(
+            offset // self.granularity in keep_granules
+            for _, offset, _ in self._handles
+        ):
+            return 0
+        driver = self._driver
+        driver.ensure_context(self.device_index)
+        torch.accelerator.synchronize(self.device_index)
+        kept: list[tuple[int, int, int]] = []
+        freed_bytes = 0
+        for handle, offset, size in self._handles:
+            granule = offset // self.granularity
+            if granule not in keep_granules:
+                driver.unmap(self.base_ptr + offset, size)
+                driver.release(handle)
+                self._mapped_granules.discard(granule)
+                freed_bytes += size
+            else:
+                kept.append((handle, offset, size))
+        self._handles = kept
+        return freed_bytes
 
     def _run_bounds(self, first: int, last: int) -> tuple[int, int]:
         """Bounds of the maximal contiguous mapped run covering `[first, last)`."""
@@ -258,6 +300,7 @@ class ExtensibleTensor:
         num_segments: int = 1,
         segment_capacities: Sequence[int] | None = None,
         export_handle_types: int = 0,
+        shrinkable: bool = False,
     ) -> None:
         if max_num_bytes < 0:
             raise ValueError("max_num_bytes must be non-negative.")
@@ -295,8 +338,12 @@ class ExtensibleTensor:
             itertools.accumulate([0, *self._segment_capacities[:-1]])
         )
         self._committed: list[int] = [0] * len(self._segment_capacities)
+        self._shrinkable: bool = shrinkable
         self._buffer: _VirtualBuffer = _VirtualBuffer(
-            max_num_bytes, self._device_index, export_handle_types
+            max_num_bytes,
+            self._device_index,
+            export_handle_types,
+            per_granule=shrinkable,
         )
 
     def full_view(self) -> torch.Tensor:
@@ -348,6 +395,26 @@ class ExtensibleTensor:
             full = self.full_view()
             for start, end in grown:
                 full[start:end].zero_()
+
+    def shrink_segments_(self, sizes: Sequence[int]) -> int:
+        """Non-destructively shrink segment prefixes and release tail granules."""
+        if not self._shrinkable:
+            raise ValueError("ExtensibleTensor was not created with shrinkable=True.")
+        if len(sizes) != self.num_segments:
+            raise ValueError(f"Expected {self.num_segments} sizes, got {len(sizes)}.")
+        for old, new in zip(self._committed, sizes):
+            if not 0 <= new <= old:
+                raise ValueError(f"Cannot shrink segment from {old} to {new} bytes.")
+        g = self._buffer.granularity
+        keep_granules: set[int] = set()
+        for offset, size in zip(self._segment_offsets, sizes):
+            if size > 0:
+                first = offset // g
+                last = (offset + size + g - 1) // g
+                keep_granules.update(range(first, last))
+        freed = self._buffer.uncommit_except(keep_granules)
+        self._committed = list(sizes)
+        return freed
 
     def release_physical(self) -> None:
         """Drop all physical pages but keep the reservation and its views."""

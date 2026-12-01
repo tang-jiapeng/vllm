@@ -92,6 +92,7 @@ class ExtensibleKVCache:
         device: torch.device,
         layout: KVCacheLayout,
         export_handle_types: int = 0,
+        shrinkable: bool = False,
     ):
         tensors = [
             tensor
@@ -129,6 +130,7 @@ class ExtensibleKVCache:
                 for start, end in pairwise([*self.segment_offsets, self.size])
             ],
             export_handle_types=export_handle_types,
+            shrinkable=shrinkable,
         )
 
     def _segments(
@@ -220,6 +222,20 @@ class ExtensibleKVCache:
             self.capacity_blocks,
             self.physical_bytes / (1 << 30),
         )
+
+    def shrink_committed(self, num_blocks: int) -> int:
+        """Non-destructively shrink the committed prefix to `num_blocks`."""
+        if not 0 <= num_blocks <= self.num_committed_blocks:
+            raise ValueError(
+                f"Cannot shrink committed blocks from {self.num_committed_blocks} "
+                f"to {num_blocks}."
+            )
+        if num_blocks == self.num_committed_blocks:
+            return 0
+        sizes = [num_blocks * stride for stride in self.segment_strides]
+        freed = self.buffer.shrink_segments_(sizes)
+        self.num_committed_blocks = num_blocks
+        return freed
 
     def committed_views(
         self,

@@ -230,6 +230,40 @@ def test_release_physical_keeps_addresses() -> None:
         et.free()
 
 
+@create_new_process_for_each_test("spawn")
+def test_shrinkable_tensor_preserves_prefix_and_releases_tail_granules() -> None:
+    _skip_unless_vmm()
+    probe = ExtensibleTensor(max_num_bytes=1, device="cuda")
+    g = probe.granularity
+    probe.free()
+
+    et = ExtensibleTensor(
+        max_num_bytes=6 * g, device="cuda", num_segments=2, shrinkable=True
+    )
+    try:
+        base = et.base_ptr
+        et.resize_per_segment_(3 * g, zero_new=True)
+        assert et.physical_bytes == 6 * g
+        et.segment_view(0)[:g].fill_(42)
+        et.segment_view(1)[:g].fill_(99)
+        torch.accelerator.synchronize()
+
+        freed = et.shrink_segments_([g, g])
+        assert freed == 4 * g
+        assert et.physical_bytes == 2 * g
+        assert et.base_ptr == base
+        assert int(et.segment_view(0)[:g].min().item()) == 42
+        assert int(et.segment_view(1)[:g].min().item()) == 99
+
+        et.resize_per_segment_(2 * g, zero_new=True)
+        assert et.physical_bytes == 4 * g
+        assert int(et.segment_view(0)[:g].min().item()) == 42
+        assert int(et.segment_view(1)[:g].min().item()) == 99
+        assert torch.count_nonzero(et.segment_view(0)[g : 2 * g]) == 0
+    finally:
+        et.free()
+
+
 @pytest.mark.skipif(torch.version.hip is not None, reason="CUDA driver export")
 @pytest.mark.parametrize("posix_fd_importer", [False, True])
 @create_new_process_for_each_test("spawn")
