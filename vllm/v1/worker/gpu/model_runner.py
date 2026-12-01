@@ -201,7 +201,11 @@ from vllm.v1.worker.utils import (
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
 )
-from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+from vllm.v1.worker.workspace import (
+    lock_workspace,
+    lock_workspace_lane,
+    use_workspace_lane,
+)
 
 logger = init_logger(__name__)
 
@@ -1169,7 +1173,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
-    def capture_model(self, *, profile_only: bool = False) -> int:
+    def capture_model(
+        self, *, profile_only: bool = False, lock_current_lane_only: bool = False
+    ) -> int:
         assert self.cudagraph_manager is not None
         capture_encoder = (
             self.model_state.supports_mm_inputs
@@ -1238,7 +1244,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not profile_only:
             # Lock workspace to prevent resizing during execution. A resize after
             # capture frees the static cuda graph buffer.
-            lock_workspace()
+            if lock_current_lane_only:
+                lock_workspace_lane()
+            else:
+                lock_workspace()
 
         end_time = time.perf_counter()
         elapsed_time = end_time - start_time
