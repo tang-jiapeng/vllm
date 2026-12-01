@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from threading import Lock, get_ident
@@ -699,6 +699,7 @@ class CoopMultiModelWorker:
         *,
         telemetry: StepTelemetry | None = None,
         wait_for_stream: torch.Stream | None = None,
+        wait_for_streams: Sequence[torch.Stream] | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         """Launch a scheduled step asynchronously in its slot context and stream."""
         slot = self.slots[model_id]
@@ -706,6 +707,10 @@ class CoopMultiModelWorker:
         stream = self._slot_stream(slot)
         if wait_for_stream is not None and wait_for_stream is not stream:
             stream.wait_stream(wait_for_stream)
+        if wait_for_streams:
+            for other in wait_for_streams:
+                if other is not stream:
+                    stream.wait_stream(other)
         timing = (
             self.step_timer.measure(telemetry)
             if telemetry is not None
