@@ -2,15 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from threading import Lock, get_ident
+from time import perf_counter
 from traceback import clear_frames
 from typing import TYPE_CHECKING
 
 import torch
 
 from vllm import envs
-from vllm.config import set_current_vllm_config
+from vllm.config import CUDAGraphMode, set_current_vllm_config
 from vllm.distributed.parallel_state import (
     cleanup_dist_env_and_memory,
     model_parallel_is_initialized,
@@ -29,9 +31,12 @@ from vllm.v1.coop.kv_cache import (
     validate_shared_mamba_ssu,
 )
 from vllm.v1.coop.slot import WorkerModelSlot
+from vllm.v1.coop.telemetry import AsyncStepTimer, StepTelemetry
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.workspace import (
     init_workspace_manager,
+    is_workspace_lane_locked,
     is_workspace_manager_initialized,
     reset_workspace_manager,
     use_workspace_lane,
@@ -78,6 +83,8 @@ class CoopMultiModelWorker:
                 raise RuntimeError("Coop requires an uninitialized process runtime")
             self._init_runtime(config)
             self._compute_stream = torch.accelerator.current_stream(self.device)
+            self.step_timer = AsyncStepTimer(self.device)
+            self._cleanup.callback(self.step_timer.clear)
             self._load_slots(config)
             self._initialize_kv_caches(config)
         except BaseException as error:
@@ -144,6 +151,13 @@ class CoopMultiModelWorker:
             with use_slot_context(spec, lane_id):
                 set_random_seed(spec.vllm_config.model_config.seed)
                 runner = GPUModelRunner(spec.vllm_config, self.device)
+                if (
+                    spec.vllm_config.compilation_config.cudagraph_mode
+                    != CUDAGraphMode.NONE
+                ):
+                    runner.observability_config = replace(
+                        runner.observability_config, cudagraph_metrics=True
+                    )
                 slot = WorkerModelSlot(spec, lane_id, runner)
                 self._cleanup.callback(_shutdown_slot, slot)
                 logger.info(
@@ -202,6 +216,54 @@ class CoopMultiModelWorker:
                 torch.accelerator.reset_peak_memory_stats(self.device)
                 _warmup_slot(slot)
                 self._check_memory_limit(f"warmup {model_id!r}", limit)
+
+        graph_slots = [
+            slot
+            for slot in self.slots.values()
+            if slot.spec.vllm_config.compilation_config.cudagraph_mode
+            != CUDAGraphMode.NONE
+        ]
+        if graph_slots:
+            self._cleanup.callback(self._release_slot_graphs, graph_slots)
+        for slot in graph_slots:
+            self._capture_slot_graphs(slot, limit)
+
+    def _capture_slot_graphs(self, slot: WorkerModelSlot, limit: int) -> None:
+        model_id = slot.spec.model_id
+        runner = slot.model_runner
+        manager = runner.cudagraph_manager
+        assert manager is not None
+        if not manager.needs_capture():
+            raise ValueError(f"Coop slot {model_id!r} has no CUDA Graphs to capture")
+
+        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+            torch.accelerator.reset_peak_memory_stats(self.device)
+            start = perf_counter()
+            slot.graph_capture_bytes = runner.capture_model(lock_current_lane_only=True)
+            slot.graph_capture_seconds = perf_counter() - start
+            slot.graph_captured = True
+            decode_reqs = [
+                desc.num_reqs if desc.num_reqs is not None else desc.num_tokens
+                for desc in manager.graphs
+                if desc.num_active_loras == 0 and desc.uniform_token_count in (None, 1)
+            ]
+            slot.captured_decode_max_reqs = min(
+                runner.max_num_reqs, max(decode_reqs, default=0)
+            )
+            assert is_workspace_lane_locked(slot.lane_id)
+            assert all(
+                sibling.graph_captured or not is_workspace_lane_locked(sibling.lane_id)
+                for sibling in self.slots.values()
+            )
+            self._check_memory_limit(f"capture {model_id!r}", limit)
+
+    def _release_slot_graphs(self, slots: list[WorkerModelSlot]) -> None:
+        # Runner shutdown resets the shared pool; release all graphs first.
+        torch.accelerator.synchronize(self.device)
+        for slot in slots:
+            manager = slot.model_runner.cudagraph_manager
+            if manager is not None:
+                manager.release_graphs()
 
     def _allocate_slot_cache(self, slot: WorkerModelSlot, budget: int) -> None:
         runner = slot.model_runner
@@ -265,18 +327,48 @@ class CoopMultiModelWorker:
                 f"the soft limit of {limit} bytes"
             )
 
-    def run_slot_step(
-        self, model_id: str, scheduler_output: "SchedulerOutput"
-    ) -> ModelRunnerOutput:
-        """Execute a scheduled step in its slot context and compute stream."""
+    def launch_slot_step(
+        self,
+        model_id: str,
+        scheduler_output: "SchedulerOutput",
+        *,
+        telemetry: StepTelemetry | None = None,
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        """Launch a scheduled step asynchronously in its slot context and stream."""
         slot = self.slots[model_id]
         runner = slot.model_runner
-        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+        timing = (
+            self.step_timer.measure(telemetry)
+            if telemetry is not None
+            else nullcontext()
+        )
+        with (
+            use_slot_context(slot.spec, slot.lane_id),
+            self._compute_stream,
+            timing as set_graph_stats,
+        ):
             output = runner.execute_model(scheduler_output)
             if output is None:
                 output = runner.sample_tokens(None)
-            if isinstance(output, AsyncModelRunnerOutput):
-                output = output.get_output()
+            if set_graph_stats is not None:
+                if isinstance(output, AsyncOutput):
+                    set_graph_stats(output.model_runner_output.cudagraph_stats)
+                elif isinstance(output, ModelRunnerOutput):
+                    set_graph_stats(output.cudagraph_stats)
+        assert isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput))
+        return output
+
+    def run_slot_step(
+        self,
+        model_id: str,
+        scheduler_output: "SchedulerOutput",
+        *,
+        telemetry: StepTelemetry | None = None,
+    ) -> ModelRunnerOutput:
+        """Execute a scheduled step and synchronize its model runner output."""
+        output = self.launch_slot_step(model_id, scheduler_output, telemetry=telemetry)
+        if isinstance(output, AsyncModelRunnerOutput):
+            output = output.get_output()
         assert isinstance(output, ModelRunnerOutput)
         return output
 
