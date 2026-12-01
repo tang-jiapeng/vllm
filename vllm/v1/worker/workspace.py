@@ -82,7 +82,7 @@ class WorkspaceManager:
         self._retained: list[tuple[Hashable, int] | None] = [
             None for _ in self._current_workspaces
         ]
-        self._locked: bool = False
+        self._locked_lanes: set[int] = set()
 
     @staticmethod
     def _workspace_size_bytes(workspace: torch.Tensor | None) -> int:
@@ -97,7 +97,7 @@ class WorkspaceManager:
         Larger scratch requests and new persistent resources raise an assertion
         error. Existing resources retain their storage throughout execution.
         """
-        self._locked = True
+        self._locked_lanes.update(range(self._num_lanes))
         if envs.VLLM_DEBUG_WORKSPACE:
             logger.info(
                 "[WORKSPACE DEBUG] Workspace locked. Current sizes: %s",
@@ -114,7 +114,7 @@ class WorkspaceManager:
         This is used during elastic EP scaling when the workspace size
         needs to grow due to changes in the number of experts.
         """
-        self._locked = False
+        self._locked_lanes.clear()
         if envs.VLLM_DEBUG_WORKSPACE:
             logger.info(
                 "[WORKSPACE DEBUG] Workspace unlocked. Current sizes: %s",
@@ -126,16 +126,43 @@ class WorkspaceManager:
             )
 
     def is_locked(self) -> bool:
-        """Check if workspace is locked."""
-        return self._locked
+        """Return whether the current lane is locked."""
+        return self.is_lane_locked()
 
-    def _get_workspace_id(self) -> int:
-        lane = _workspace_lane.get()
-        if lane >= self._num_lanes:
+    def all_lanes_locked(self) -> bool:
+        """Return whether every configured lane is locked."""
+        return len(self._locked_lanes) == self._num_lanes
+
+    def _get_lane(self, lane: int | None = None) -> int:
+        if lane is None:
+            lane = _workspace_lane.get()
+        if not 0 <= lane < self._num_lanes:
             raise RuntimeError(
                 f"Workspace lane {lane} is not configured; manager has "
                 f"{self._num_lanes} lane(s)."
             )
+        return lane
+
+    def lock_lane(self, lane: int | None = None) -> None:
+        """Prevent growth and new persistent resources in the selected lane."""
+        resolved = self._get_lane(lane)
+        self._locked_lanes.add(resolved)
+        if envs.VLLM_DEBUG_WORKSPACE:
+            logger.info("[WORKSPACE DEBUG] Workspace lane %d locked.", resolved)
+
+    def unlock_lane(self, lane: int | None = None) -> None:
+        """Allow allocations in the selected lane again."""
+        resolved = self._get_lane(lane)
+        self._locked_lanes.discard(resolved)
+        if envs.VLLM_DEBUG_WORKSPACE:
+            logger.info("[WORKSPACE DEBUG] Workspace lane %d unlocked.", resolved)
+
+    def is_lane_locked(self, lane: int | None = None) -> bool:
+        """Return whether the selected lane (current by default) is locked."""
+        return self._get_lane(lane) in self._locked_lanes
+
+    def _get_workspace_id(self) -> int:
+        lane = self._get_lane()
         # One set of workspaces shared by every microbatch (TP-only DBO) or one
         # per microbatch.
         ubatch = dbo_current_ubatch_id() if self._num_ubatches > 1 else 0
@@ -147,21 +174,20 @@ class WorkspaceManager:
         The first request calls `factory` and stores its result for the lifetime
         of this manager. Later requests return the same object without calling
         the factory again. Each ubatch/lane pair has a separate cache. Once the
-        manager is locked, requesting a key missing from that cache raises an
+        lane is locked, requesting a key missing from that cache raises an
         AssertionError.
 
         Keys must identify the resource type and configuration. Callers must not
         resize or replace tensor storage held by a cached resource once the
-        manager is locked. Uses of the
-        same resource must not overlap; include the CUDA stream in the key when
-        streams can execute concurrently.
+        lane is locked. Uses of the same resource must not overlap; include the
+        CUDA stream in the key when streams can execute concurrently.
 
         With torch.compile, call this inside a runtime custom op so resource
         selection happens during execution.
         """
         resources = self._persistent_resources[self._get_workspace_id()]
         if key not in resources:
-            if self._locked:
+            if _workspace_lane.get() in self._locked_lanes:
                 raise AssertionError(
                     f"Workspace is locked but {key!r} was not allocated during "
                     "warmup for the current ubatch and lane."
@@ -286,7 +312,7 @@ class WorkspaceManager:
                     )
                 return "unknown"
 
-            if self._locked:
+            if _workspace_lane.get() in self._locked_lanes:
                 raise AssertionError(
                     f"Workspace is locked but allocation from '{get_caller_info()}' "
                     f"requires {required_bytes / _MB:.2f} MB, current size is "
@@ -401,6 +427,16 @@ def lock_workspace() -> None:
 
     """
     current_workspace_manager().lock()
+
+
+def lock_workspace_lane(lane: int | None = None) -> None:
+    """Lock the selected workspace lane (current by default)."""
+    current_workspace_manager().lock_lane(lane)
+
+
+def is_workspace_lane_locked(lane: int | None = None) -> bool:
+    """Return whether the selected workspace lane is locked."""
+    return current_workspace_manager().is_lane_locked(lane)
 
 
 def unlock_workspace() -> None:

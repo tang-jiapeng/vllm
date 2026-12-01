@@ -130,6 +130,40 @@ def test_workspace_lane_validation(monkeypatch) -> None:
         workspace.WorkspaceManager(torch.device("cpu"), num_lanes=0)
 
 
+def test_workspace_lane_lock_isolates_allocations() -> None:
+    manager = workspace.WorkspaceManager(torch.device("cpu"), num_lanes=2)
+    (scratch,) = manager.get_simultaneous(((256,), torch.uint8))
+    persistent = manager.get_persistent("buffer", (8,), torch.uint8)
+    manager.lock_lane(0)
+
+    assert manager.is_lane_locked()
+    assert manager.is_locked()
+    assert not manager.all_lanes_locked()
+    with pytest.raises(AssertionError, match="Workspace growth is not allowed"):
+        manager.get_simultaneous(((512,), torch.uint8))
+    with pytest.raises(AssertionError, match="was not allocated during warmup"):
+        manager.get_persistent("new", (8,), torch.uint8)
+
+    with workspace.use_workspace_lane(1):
+        assert not manager.is_lane_locked()
+        assert not manager.is_locked()
+        (other,) = manager.get_simultaneous(((512,), torch.uint8))
+        assert other.numel() == 512
+        assert manager.get_persistent("buffer", (8,), torch.uint8) is not persistent
+        manager.lock_lane()
+        assert manager.is_locked()
+
+    assert manager.all_lanes_locked()
+    manager.unlock_lane(1)
+    assert not manager.all_lanes_locked()
+    assert manager.is_locked()
+    assert not manager.is_lane_locked(1)
+    assert manager.is_lane_locked(0)
+    (same,) = manager.get_simultaneous(((256,), torch.uint8))
+    assert same.data_ptr() == scratch.data_ptr()
+    assert manager.get_persistent("buffer", (8,), torch.uint8) is persistent
+
+
 def test_persistent_resources_are_lazy_and_isolated(monkeypatch) -> None:
     """Only the requesting slot allocates; each ubatch/lane owns its resource."""
     active_ubatch = 0

@@ -25,7 +25,7 @@ class SlotSpec:
 
 @config(frozen=True)
 class CoopConfig:
-    """Fixed model slots for single-device eager execution.
+    """Fixed model slots for single-device execution.
 
     All slots share one physical GPU; `assigned_physical_gpu_ids` is set
     process-wide by vLLM's platform layer and cannot be changed to a different
@@ -38,6 +38,8 @@ class CoopConfig:
     """Soft limit on device-visible memory use, in bytes."""
     safety_margin_bytes: int = Field(default=2 << 30, ge=0)
     """Headroom reserved outside the static cache budget, in bytes."""
+    async_pipeline: bool = Field(default=False)
+    """Overlap peer slot scheduling and output processing with GPU execution."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:
@@ -127,12 +129,16 @@ def _unsupported_configuration(cfg: VllmConfig) -> str | None:
     mm = model.multimodal_config
     if mm is not None and (not mm.language_model_only or mm.enable_mm_embeds):
         return "Coop requires language_model_only for multimodal models"
-    if (
-        not model.enforce_eager
-        or compilation.mode != CompilationMode.NONE
-        or compilation.cudagraph_mode != CUDAGraphMode.NONE
+    if compilation.mode != CompilationMode.NONE:
+        return "Coop does not support torch.compile"
+    if model.enforce_eager:
+        if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+            return "enforce_eager requires CUDAGraphMode.NONE"
+    elif compilation.cudagraph_mode not in (
+        CUDAGraphMode.NONE,
+        CUDAGraphMode.FULL_DECODE_ONLY,
     ):
-        return "Coop requires enforce_eager with compilation and CUDA Graphs disabled"
+        return "Coop supports only CUDAGraphMode.NONE or FULL_DECODE_ONLY"
     if model.max_model_len <= 0 or model.original_max_model_len == -1:
         return "Coop requires a fixed positive max_model_len"
     if (

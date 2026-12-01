@@ -8,6 +8,8 @@ from transformers import LlamaConfig
 from tests.v1.core.utils import new_kv_cache_layer, new_mamba_layer
 from vllm.config import (
     CacheConfig,
+    CompilationMode,
+    CUDAGraphMode,
     DeviceConfig,
     MambaConfig,
     ModelConfig,
@@ -152,7 +154,18 @@ def test_coop_rejects_different_gpu_selections(make_config):
 @pytest.mark.parametrize(
     ("section", "setting", "value", "error"),
     [
-        ("model_config", "enforce_eager", False, "requires enforce_eager"),
+        (
+            "compilation_config",
+            "mode",
+            CompilationMode.VLLM_COMPILE,
+            "does not support torch.compile",
+        ),
+        (
+            "compilation_config",
+            "cudagraph_mode",
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            "enforce_eager requires CUDAGraphMode.NONE",
+        ),
         ("model_config", "original_max_model_len", -1, "fixed positive max_model_len"),
         ("scheduler_config", "async_scheduling", True, "native synchronous scheduler"),
         ("cache_config", "enable_prefix_caching", True, "prefix caching disabled"),
@@ -173,6 +186,27 @@ def test_coop_rejects_incompatible_native_settings(
 
     with pytest.raises(ValueError, match=error):
         CoopConfig((SlotSpec("a", native),), 8 << 30)
+
+
+def test_coop_accepts_per_slot_decode_graph_and_async_pipeline(make_config):
+    graph_cfg = make_config()
+    graph_cfg.model_config.enforce_eager = False
+    graph_cfg.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+
+    eager_cfg = make_config()
+
+    config = CoopConfig(
+        (SlotSpec("a", graph_cfg), SlotSpec("b", eager_cfg)),
+        device_soft_limit_bytes=8 << 30,
+        async_pipeline=True,
+    )
+    assert config.async_pipeline is True
+
+    bad_cfg = make_config()
+    bad_cfg.model_config.enforce_eager = False
+    bad_cfg.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+    with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
+        CoopConfig((SlotSpec("a", bad_cfg),), 8 << 30)
 
 
 @pytest.mark.parametrize(
