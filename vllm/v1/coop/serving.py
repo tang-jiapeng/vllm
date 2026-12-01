@@ -61,7 +61,7 @@ class _ChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: str
-    content: str
+    content: str | list[dict[str, Any]]
 
 
 class _ChatCompletionRequest(BaseModel):
@@ -113,12 +113,14 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         engine_kwargs.setdefault("stream_interval", 1)
 
         use_graph = entry.get("cudagraph_decode_only", True)
+        use_encoder_graph = bool(entry.get("cudagraph_mm_encoder", False))
         if use_graph:
             engine_kwargs["enforce_eager"] = False
             max_seqs = int(engine_kwargs["max_num_seqs"])
             compilation = CompilationConfig(
                 mode=CompilationMode.NONE,
                 cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                cudagraph_mm_encoder=use_encoder_graph,
                 decode_cudagraph_capture_request_sizes=list(range(1, max_seqs + 1)),
             )
         else:
@@ -126,6 +128,7 @@ def load_coop_config(path: str | Path) -> CoopConfig:
             compilation = CompilationConfig(
                 mode=CompilationMode.NONE,
                 cudagraph_mode=CUDAGraphMode.NONE,
+                cudagraph_mm_encoder=use_encoder_graph,
             )
 
         vllm_cfg = EngineArgs(
@@ -137,6 +140,8 @@ def load_coop_config(path: str | Path) -> CoopConfig:
                 vllm_config=vllm_cfg,
                 max_queued_reqs=entry.get("max_queued_reqs", 64),
                 static_cache_fraction=entry.get("static_cache_fraction"),
+                gpu_time_weight=float(entry.get("gpu_time_weight", 1.0)),
+                stream_priority=int(entry.get("stream_priority", 0)),
             )
         )
 
@@ -148,6 +153,7 @@ def load_coop_config(path: str | Path) -> CoopConfig:
             "Coop config must set device_soft_limit_bytes or device_soft_limit_gib"
         )
 
+    peer_chunk = raw.get("peer_aware_chunk_tokens")
     return CoopConfig(
         slots=tuple(slots),
         device_soft_limit_bytes=int(soft_limit),
@@ -159,6 +165,9 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         active_shrink_headroom_blocks=int(raw.get("active_shrink_headroom_blocks", 2)),
         spatial_mode=raw.get("spatial_mode", "off"),
         spatial_min_speedup_ratio=float(raw.get("spatial_min_speedup_ratio", 1.02)),
+        scheduling_policy=raw.get("scheduling_policy", "round_robin"),
+        graph_pool_mode=raw.get("graph_pool_mode", "shared"),
+        peer_aware_chunk_tokens=int(peer_chunk) if peer_chunk is not None else None,
     )
 
 

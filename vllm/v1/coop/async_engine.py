@@ -8,16 +8,16 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from queue import Empty, Queue
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
 
-from vllm.inputs import TokensPrompt
+from vllm.inputs import EngineInput, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams
 from vllm.v1.coop.config import CoopConfig
-from vllm.v1.coop.entrypoint import CoopOfflineRunner, CoopOutput
+from vllm.v1.coop.entrypoint import CoopOfflineRunner, CoopOutput, render_slot_chat
 from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
 from vllm.v1.coop.slot import RequestHandle
 from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
@@ -41,7 +41,7 @@ class _StreamState:
 class _AddRequestCmd:
     model_id: str
     request_id: str
-    prompt: str | list[int] | TokensPrompt
+    prompt: str | list[int] | TokensPrompt | TextPrompt | EngineInput
     sampling_params: SamplingParams
     stream: _StreamState
     admit_future: asyncio.Future[RequestHandle]
@@ -69,7 +69,10 @@ class AsyncCoopEngine:
         self._max_pending_commands = max_pending_commands
         self._max_commands_per_tick = max_commands_per_tick
         self._state_lock = Lock()
+        self._render_cond = Condition(self._state_lock)
         self._accepting = False
+        self._active_renders = 0
+        self._renderers: dict[str, tuple[Any, Any]] = {}
         self._commands: Queue[_AddRequestCmd | _QueryCmd] = Queue()
         self._wakeup = Event()
         self._ready = Event()
@@ -158,35 +161,39 @@ class AsyncCoopEngine:
         messages: list[Any],
         *,
         add_generation_prompt: bool = True,
-    ) -> str:
-        """Render chat messages using the target slot's tokenizer chat template."""
-
-        def _render(runner: CoopOfflineRunner) -> str:
-            if model_id not in runner._slots:
+    ) -> str | EngineInput:
+        """Render text or multimodal chat messages off the owner thread."""
+        with self._state_lock:
+            if not self._accepting:
+                if self._fatal_error is not None:
+                    raise RuntimeError(
+                        "AsyncCoopEngine has failed"
+                    ) from self._fatal_error
+                if self._stop.is_set():
+                    raise RuntimeError("AsyncCoopEngine is closed")
+                raise RuntimeError("AsyncCoopEngine is not started")
+            if model_id not in self._renderers:
                 raise KeyError(f"Unknown model_id {model_id!r}")
-            tokenizer = runner._slots[model_id].input_processor.renderer.tokenizer
-            if tokenizer is not None and getattr(tokenizer, "chat_template", None):
-                rendered = tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=add_generation_prompt,
-                )
-                assert isinstance(rendered, str)
-                return rendered
-            lines = [
-                f"{msg.get('role', 'user')}: {msg.get('content', '')}"
-                for msg in messages
-            ]
-            if add_generation_prompt:
-                lines.append("assistant:")
-            return "\n".join(lines)
-
-        return await self._run_query(_render)
+            renderer, model_config = self._renderers[model_id]
+            self._active_renders += 1
+        try:
+            return await asyncio.to_thread(
+                render_slot_chat,
+                renderer,
+                model_config,
+                messages,
+                add_generation_prompt=add_generation_prompt,
+            )
+        finally:
+            with self._state_lock:
+                self._active_renders -= 1
+                if self._active_renders == 0:
+                    self._render_cond.notify_all()
 
     async def generate(
         self,
         model_id: str,
-        prompt: str | list[int] | TokensPrompt,
+        prompt: str | list[int] | TokensPrompt | TextPrompt | EngineInput,
         sampling_params: SamplingParams,
         *,
         request_id: str | None = None,
@@ -245,7 +252,12 @@ class AsyncCoopEngine:
         try:
             runner = CoopOfflineRunner(self._config)
             self._runner = runner
+            renderers = {
+                mid: (slot.input_processor.renderer, slot.input_processor.model_config)
+                for mid, slot in runner._slots.items()
+            }
             with self._state_lock:
+                self._renderers = renderers
                 self._accepting = True
         except BaseException as error:
             self._init_error = error
@@ -271,6 +283,9 @@ class AsyncCoopEngine:
         finally:
             with self._state_lock:
                 self._accepting = False
+                while self._active_renders > 0:
+                    self._render_cond.wait()
+                self._renderers.clear()
             self._fail_pending(RuntimeError("AsyncCoopEngine closed"))
             self._runner = None
             try:
