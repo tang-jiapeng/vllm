@@ -15,7 +15,19 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.v1.coop.config import CoopConfig
-from vllm.v1.coop.slot import EngineModelSlot, RequestHandle, RequestRegistry
+from vllm.v1.coop.kv_cache import CommittedBlockGate
+from vllm.v1.coop.memory import (
+    ElasticStats,
+    MemoryLedgerSnapshot,
+    VMMKVPoolController,
+)
+from vllm.v1.coop.slot import (
+    EngineModelSlot,
+    RequestHandle,
+    RequestRegistry,
+    SlotState,
+    WorkerModelSlot,
+)
 from vllm.v1.coop.telemetry import StepTelemetry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
@@ -124,35 +136,66 @@ class CoopEngineCore:
         self._in_flight: deque[_PendingSlotStep] = deque()
         self._in_flight_models: set[str] = set()
         self._next_step_id = 0
+        self._memory_controller: VMMKVPoolController | None = None
         try:
             self._worker = CoopMultiModelWorker(config)
             self._cleanup.callback(self._worker.close)
             self._cleanup.callback(self.slots.clear)
+            self._cleanup.callback(self._shutdown_schedulers)
             for worker_slot in self._worker.slots.values():
-                spec = worker_slot.spec
-                cfg = spec.vllm_config
-                cache = worker_slot.scheduler_kv_cache_config
-                assert cache is not None
-                with use_slot_context(spec, worker_slot.lane_id):
-                    if not cache.kv_cache_groups:
-                        cfg.scheduler_config.enable_chunked_prefill = False
-                    manager = StructuredOutputManager(cfg)
-                    self._cleanup.callback(manager.clear_backend)
-                    block_size, hash_block_size = resolve_kv_cache_block_sizes(
-                        cache, cfg
-                    )
-                    scheduler = Scheduler(
-                        cfg,
-                        cache,
-                        manager,
-                        block_size=block_size,
-                        hash_block_size=hash_block_size,
-                    )
-                    self._cleanup.callback(scheduler.shutdown)
-                self.slots[spec.model_id] = EngineModelSlot(spec, scheduler)
+                scheduler, gate = self._build_scheduler(worker_slot)
+                self.slots[worker_slot.spec.model_id] = EngineModelSlot(
+                    worker_slot.spec, scheduler, committed_block_gate=gate
+                )
+            if config.elastic_mode != "static":
+                self._memory_controller = VMMKVPoolController(
+                    self._worker,
+                    self._replace_scheduler,
+                    allow_active_shrink=config.elastic_mode == "shared_vmm",
+                    idle_after_ms=config.reclaim_idle_after_ms,
+                    active_headroom_blocks=config.active_shrink_headroom_blocks,
+                )
         except BaseException as error:
             self._fail(error)
             raise
+
+    def _build_scheduler(
+        self, worker_slot: WorkerModelSlot
+    ) -> tuple[Scheduler, CommittedBlockGate | None]:
+        spec = worker_slot.spec
+        cfg = spec.vllm_config
+        cache = worker_slot.scheduler_kv_cache_config
+        assert cache is not None
+        with use_slot_context(spec, worker_slot.lane_id):
+            if not cache.kv_cache_groups:
+                cfg.scheduler_config.enable_chunked_prefill = False
+            manager = StructuredOutputManager(cfg)
+            self._cleanup.callback(manager.clear_backend)
+            block_size, hash_block_size = resolve_kv_cache_block_sizes(cache, cfg)
+            scheduler = Scheduler(
+                cfg,
+                cache,
+                manager,
+                block_size=block_size,
+                hash_block_size=hash_block_size,
+            )
+            gate: CommittedBlockGate | None = None
+            extensible = worker_slot.model_runner.extensible_kv_cache
+            if extensible is not None:
+                gate = CommittedBlockGate(
+                    scheduler.kv_cache_manager.block_pool,
+                    extensible.num_committed_blocks,
+                )
+        return scheduler, gate
+
+    def _replace_scheduler(self, slot: EngineModelSlot) -> None:
+        slot.scheduler.shutdown()
+        worker_slot = self._worker.slots[slot.spec.model_id]
+        slot.scheduler, slot.committed_block_gate = self._build_scheduler(worker_slot)
+
+    def _shutdown_schedulers(self) -> None:
+        for slot in self.slots.values():
+            slot.scheduler.shutdown()
 
     def check_admission(self, model_id: str) -> EngineModelSlot:
         """Check a slot's capacity before preparing a request."""
@@ -198,6 +241,18 @@ class CoopEngineCore:
                 f"({scheduler.max_num_scheduled_tokens})"
             )
         _validate_sampler_limits(params, len(tokens))
+
+        if (
+            self._memory_controller is not None
+            and self._worker.slots[model_id].memory.state is SlotState.IDLE_RECLAIMED
+        ):
+            self._memory_controller.wake(
+                self.slots,
+                slot,
+                monotonic(),
+                in_flight_models=self._in_flight_models,
+            )
+            scheduler = slot.scheduler
 
         external_id = request.request_id
         if request.external_req_id is not None:
@@ -252,11 +307,30 @@ class CoopEngineCore:
             slot.scheduler.has_requests() for slot in self.slots.values()
         )
 
+    def memory_ledger(self) -> MemoryLedgerSnapshot:
+        """Return the current KV cache budget and per-slot physical charges."""
+        self.check_running()
+        assert self._worker.ledger is not None
+        return self._worker.ledger.snapshot(self._worker.device_memory())
+
+    def elastic_stats(self) -> ElasticStats:
+        """Return completed elastic cache maintenance statistics."""
+        self.check_running()
+        if self._memory_controller is None:
+            return ElasticStats("static")
+        return self._memory_controller.stats
+
     def step(self) -> CoopStepResult:
         """Advance one runnable slot and return native request outputs."""
         self.check_running()
         try:
             outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
+            if self._memory_controller is not None:
+                self._memory_controller.maintain(
+                    self.slots,
+                    monotonic(),
+                    in_flight_models=self._in_flight_models,
+                )
             self._fill_pipeline()
             if not self._in_flight:
                 return CoopStepResult(None, 0, 0, outputs)

@@ -1,0 +1,240 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import pytest
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import LlamaConfig, TokenizersBackend
+
+from vllm import SamplingParams
+from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
+from vllm.utils.vmm_driver import vmm_unavailable_reason
+from vllm.v1.coop import CoopConfig, CoopOfflineRunner, SlotSpec
+from vllm.v1.coop.slot import SlotState
+
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.skipif(
+        not current_platform.is_cuda_alike(), reason="Coop requires CUDA or ROCm"
+    ),
+]
+
+
+@pytest.fixture
+def tiny_elastic_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=64,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=256,
+    ).save_pretrained(tmp_path)
+    vocab = {"[PAD]": 0, "[UNK]": 1, "hello": 2, "world": 3, "answer": 4}
+    vocab.update({f"token{i}": i for i in range(5, 64)})
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.decoder = decoders.WordPiece()
+    TokenizersBackend(
+        tokenizer_object=tokenizer, unk_token="[UNK]", pad_token="[PAD]"
+    ).save_pretrained(tmp_path)
+    return tmp_path
+
+
+def _slot_cfg(model_path, *, max_num_seqs: int = 4, max_model_len: int = 256):
+    compilation = CompilationConfig(
+        mode=CompilationMode.NONE,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_cudagraph_capture_request_sizes=list(range(1, max_num_seqs + 1)),
+    )
+    return EngineArgs(
+        model=str(model_path),
+        load_format="dummy",
+        dtype="float16",
+        max_model_len=max_model_len,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=256,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=False,
+        enable_extensible_kv_cache=False,
+        enforce_eager=False,
+        async_scheduling=False,
+        compilation_config=compilation,
+        seed=0,
+    ).create_engine_config()
+
+
+def _graph_ids(runner: CoopOfflineRunner, model_id: str) -> tuple[int, ...]:
+    manager = runner._engine._worker.slots[model_id].model_runner.cudagraph_manager
+    assert manager is not None
+    return tuple(id(graph) for graph in manager.graphs.values())
+
+
+def _kv_ptrs(runner: CoopOfflineRunner, model_id: str) -> tuple[int, ...]:
+    return tuple(
+        t.data_ptr()
+        for t in runner._engine._worker.slots[model_id].model_runner.kv_caches
+    )
+
+
+def _skip_unless_vmm() -> None:
+    if (reason := vmm_unavailable_reason()) is not None:
+        pytest.skip(f"VMM unavailable: {reason}")
+
+
+def test_vmm_idle_reclaim_grow_and_wake_preserves_graph(tiny_elastic_model):
+    _skip_unless_vmm()
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    config = CoopConfig(
+        slots=tuple(
+            SlotSpec(
+                mid,
+                _slot_cfg(tiny_elastic_model),
+                max_queued_reqs=4,
+            )
+            for mid in ("a", "b")
+        ),
+        device_soft_limit_bytes=2 << 30,
+        safety_margin_bytes=128 << 20,
+        elastic_mode="idle_reclaim",
+        elastic_backend="vmm",
+        reclaim_idle_after_ms=60_000.0,
+    )
+    with CoopOfflineRunner(config) as runner:
+        controller = runner._engine._memory_controller
+        assert controller is not None
+        assert runner.elastic_stats().active_backend == "vmm"
+
+        graphs_b = _graph_ids(runner, "b")
+        ptrs_b = _kv_ptrs(runner, "b")
+        slot_a = runner._engine.slots["a"]
+        slot_b = runner._engine.slots["b"]
+        initial_a = runner.memory_ledger().slot_bytes["a"]
+
+        freed = controller.reclaim(slot_b)
+        assert freed > 0
+        assert (
+            runner._engine._worker.slots["b"].memory.state is SlotState.IDLE_RECLAIMED
+        )
+        assert controller.extend(slot_a) > 0
+        assert runner.memory_ledger().slot_bytes["a"] > initial_a
+
+        # Insufficient budget fails cleanly back to IDLE_RECLAIMED.
+        with pytest.raises(ValueError, match="committed KV blocks"):
+            controller.rehydrate(slot_b, budget=1)
+        assert (
+            runner._engine._worker.slots["b"].memory.state is SlotState.IDLE_RECLAIMED
+        )
+
+        # Explicit wake ignores reclaim_idle_after_ms for a zero-request peer.
+        handle_b = runner.add_request("b", "wake", [2, 3, 4], params)
+        assert runner._engine._worker.slots["b"].memory.state is SlotState.SERVING
+        assert _graph_ids(runner, "b") == graphs_b
+        assert _kv_ptrs(runner, "b") == ptrs_b
+        (result,) = runner.run_until_complete()
+        assert result.handle == handle_b
+        assert len(result.output.outputs[0].token_ids) == 4
+
+
+def test_shared_vmm_active_tail_borrowing_across_three_active_slots(
+    tiny_elastic_model,
+):
+    _skip_unless_vmm()
+    # Configure 3 active slots where "b" and "c" hold unused tail granules
+    # while running live short requests, and "a" borrows those granules live.
+    params_short = SamplingParams(temperature=0, max_tokens=6, ignore_eos=True)
+    params_long = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    long_prompt = [2, 3, 4, 5] * 32  # 128 tokens = 8 blocks per request
+
+    def run(*, elastic_mode: str, async_pipeline: bool):
+        config = CoopConfig(
+            slots=tuple(
+                SlotSpec(
+                    mid,
+                    _slot_cfg(tiny_elastic_model, max_num_seqs=4, max_model_len=256),
+                    max_queued_reqs=4,
+                    static_cache_fraction=0.10 if mid == "a" else 0.45,
+                )
+                for mid in ("a", "b", "c")
+            ),
+            device_soft_limit_bytes=2 << 30,
+            safety_margin_bytes=128 << 20,
+            async_pipeline=async_pipeline,
+            elastic_mode=elastic_mode,  # type: ignore[arg-type]
+            elastic_backend="vmm" if elastic_mode != "static" else "auto",
+            active_shrink_headroom_blocks=2,
+        )
+        with CoopOfflineRunner(config) as runner:
+            graphs_before = {mid: _graph_ids(runner, mid) for mid in ("a", "b", "c")}
+            ptrs_before = {mid: _kv_ptrs(runner, mid) for mid in ("a", "b", "c")}
+
+            # Keep all 3 slots simultaneously active (0 idle slots!).
+            runner.add_request("b", "live_b", [2, 3, 4], params_short)
+            runner.add_request("c", "live_c", [4, 3, 2], params_short)
+            for i in range(4):
+                runner.add_request("a", f"burst_{i}", long_prompt, params_long)
+
+            # Force active tail shrinking explicitly on a live donor slot and
+            # verify live prefix outputs remain bit-exact and Graphs stay valid.
+            if elastic_mode == "shared_vmm":
+                runner.step()
+                controller = runner._engine._memory_controller
+                assert controller is not None
+                freed_b = controller.shrink_active(runner._engine.slots["b"])
+                freed_c = controller.shrink_active(runner._engine.slots["c"])
+                assert freed_b > 0 or freed_c > 0
+                assert controller.extend(runner._engine.slots["a"]) > 0
+
+            outputs = runner.run_until_complete()
+            stats = runner.elastic_stats()
+            for mid in ("a", "b", "c"):
+                assert _graph_ids(runner, mid) == graphs_before[mid]
+                assert _kv_ptrs(runner, mid) == ptrs_before[mid]
+            tokens = {
+                (item.model_id, item.request_id): list(item.output.outputs[0].token_ids)
+                for item in outputs
+            }
+            return tokens, stats
+
+    static_tokens, _ = run(elastic_mode="static", async_pipeline=False)
+    shared_tokens, shared_stats = run(elastic_mode="shared_vmm", async_pipeline=True)
+
+    assert shared_tokens == static_tokens
+    assert shared_stats.active_backend == "vmm"
+    assert shared_stats.active_shrink_count >= 1
+    assert shared_stats.reclaim_count == 0
+
+
+def test_rebuild_fallback_preserves_peer_graph_and_generation(tiny_elastic_model):
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    config = CoopConfig(
+        slots=tuple(
+            SlotSpec(mid, _slot_cfg(tiny_elastic_model), max_queued_reqs=2)
+            for mid in ("a", "b")
+        ),
+        device_soft_limit_bytes=2 << 30,
+        safety_margin_bytes=128 << 20,
+        elastic_mode="idle_reclaim",
+        elastic_backend="rebuild",
+    )
+    with CoopOfflineRunner(config) as runner:
+        controller = runner._engine._memory_controller
+        assert controller is not None
+        assert runner.elastic_stats().active_backend == "rebuild"
+
+        graphs_a = _graph_ids(runner, "a")
+        slot_b = runner._engine.slots["b"]
+        assert controller.reclaim(slot_b) > 0
+        assert _graph_ids(runner, "a") == graphs_a
+
+        handle_b = runner.add_request("b", "wake", [2, 3, 4], params)
+        assert handle_b.slot_generation == 1
+        assert _graph_ids(runner, "a") == graphs_a
+        (result,) = runner.run_until_complete()
+        assert result.handle == handle_b
+        assert len(result.output.outputs[0].token_ids) == 4
