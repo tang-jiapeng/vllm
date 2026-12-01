@@ -147,22 +147,30 @@ class ElasticStats:
     last_freed_bytes: int = 0
 
 
-def _waiting_block_shortfall(slot: EngineModelSlot) -> int:
+def _block_shortfall(slot: EngineModelSlot, running_headroom_blocks: int) -> int:
     scheduler = slot.scheduler
-    if not scheduler.waiting:
-        return 0
     groups = scheduler.kv_cache_config.kv_cache_groups
     if not groups:
         return 0
-    cfg = slot.spec.vllm_config
-    needed = 0
-    for request in scheduler.waiting:
-        tokens = request.num_tokens + 1
-        for group in groups:
-            cap = group.max_allocated_blocks_per_request(cfg)
-            needed += min(ceil(tokens / group.block_size), cap)
     free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-    return max(0, needed - free)
+    if scheduler.waiting:
+        cfg = slot.spec.vllm_config
+        needed = 0
+        for request in scheduler.waiting:
+            tokens = request.num_tokens + 1
+            for group in groups:
+                cap = group.max_allocated_blocks_per_request(cfg)
+                needed += min(ceil(tokens / group.block_size), cap)
+        return max(0, needed - free)
+    # Protect previously shrunk active slots before running decodes run out of blocks.
+    if (
+        slot.committed_block_gate is not None
+        and scheduler.running
+        and running_headroom_blocks > 0
+        and free < running_headroom_blocks
+    ):
+        return max(running_headroom_blocks - free, len(scheduler.running))
+    return 0
 
 
 class VMMKVPoolController:
@@ -246,11 +254,9 @@ class VMMKVPoolController:
         start = monotonic()
         old_blocks = gate.committed_blocks
         gate.resize(target)
-        try:
-            freed = self._worker.shrink_vmm_cache(name, target)
-        except BaseException:
-            gate.resize(old_blocks)
-            raise
+        # Never re-open tail blocks if unmapping fails mid-way: partial driver
+        # unmaps may already have invalidated tail addresses.
+        freed = self._worker.shrink_vmm_cache(name, target)
         if freed == 0:
             gate.resize(old_blocks)
             return 0
@@ -391,6 +397,8 @@ class VMMKVPoolController:
                     if slot is not target
                     and self._memory(slot).state is SlotState.SERVING
                     and not slot.scheduler.waiting
+                    and slot.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+                    > self._active_headroom_blocks
                 ),
                 key=lambda s: self._memory(s).physical_cache_bytes,
                 reverse=True,
@@ -475,7 +483,7 @@ class VMMKVPoolController:
             mem = self._memory(slot)
             if mem.state is not SlotState.SERVING:
                 continue
-            shortfall = _waiting_block_shortfall(slot)
+            shortfall = _block_shortfall(slot, self._active_headroom_blocks)
             if shortfall <= 0:
                 continue
             scheduler = slot.scheduler
@@ -505,7 +513,7 @@ class VMMKVPoolController:
             if donors is None or self.ledger.available_cache_bytes <= 0:
                 continue
             if gate is not None:
-                self.extend(slot)
+                self.extend(slot, desired)
             else:
                 waiting = list(scheduler.waiting)
                 self._release(slot)

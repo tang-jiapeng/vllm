@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from queue import Empty, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any
 from uuid import uuid4
 
@@ -24,6 +25,10 @@ from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
 logger = init_logger(__name__)
 
 _SENTINEL = object()
+
+
+class CoopQueueFullError(RuntimeError):
+    """Raised when `AsyncCoopEngine` command backpressure limit is reached."""
 
 
 @dataclass
@@ -52,9 +57,19 @@ class _QueryCmd:
 class AsyncCoopEngine:
     """Asyncio frontend driving `CoopOfflineRunner` on one dedicated owner thread."""
 
-    def __init__(self, config: CoopConfig) -> None:
+    def __init__(
+        self,
+        config: CoopConfig,
+        *,
+        max_pending_commands: int = 256,
+        max_commands_per_tick: int = 32,
+    ) -> None:
         self._config = config
         self._model_ids = tuple(slot.model_id for slot in config.slots)
+        self._max_pending_commands = max_pending_commands
+        self._max_commands_per_tick = max_commands_per_tick
+        self._state_lock = Lock()
+        self._accepting = False
         self._commands: Queue[_AddRequestCmd | _QueryCmd] = Queue()
         self._wakeup = Event()
         self._ready = Event()
@@ -100,20 +115,25 @@ class AsyncCoopEngine:
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
         await self.aclose()
 
-    def _ensure_running(self) -> None:
-        if self._thread is None or not self._ready.is_set():
-            raise RuntimeError("AsyncCoopEngine is not started")
-        if self._fatal_error is not None:
-            raise RuntimeError("AsyncCoopEngine has failed") from self._fatal_error
-        if self._stop.is_set():
-            raise RuntimeError("AsyncCoopEngine is closed")
+    def _enqueue(self, cmd: _AddRequestCmd | _QueryCmd) -> None:
+        with self._state_lock:
+            if not self._accepting:
+                if self._fatal_error is not None:
+                    raise RuntimeError(
+                        "AsyncCoopEngine has failed"
+                    ) from self._fatal_error
+                if self._stop.is_set():
+                    raise RuntimeError("AsyncCoopEngine is closed")
+                raise RuntimeError("AsyncCoopEngine is not started")
+            if self._commands.qsize() >= self._max_pending_commands:
+                raise CoopQueueFullError("AsyncCoopEngine command queue is full")
+            self._commands.put(cmd)
+        self._wakeup.set()
 
     async def _run_query(self, fn: Callable[[CoopOfflineRunner], Any]) -> Any:
-        self._ensure_running()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
-        self._commands.put(_QueryCmd(fn=fn, loop=loop, future=future))
-        self._wakeup.set()
+        self._enqueue(_QueryCmd(fn=fn, loop=loop, future=future))
         return await future
 
     async def memory_ledger(self) -> MemoryLedgerSnapshot:
@@ -172,12 +192,11 @@ class AsyncCoopEngine:
         request_id: str | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Stream `RequestOutput` updates for one request on `model_id`."""
-        self._ensure_running()
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[object] = asyncio.Queue()
         admit_future: asyncio.Future[RequestHandle] = loop.create_future()
         req_id = request_id or uuid4().hex
-        self._commands.put(
+        self._enqueue(
             _AddRequestCmd(
                 model_id=model_id,
                 request_id=req_id,
@@ -187,10 +206,10 @@ class AsyncCoopEngine:
                 admit_future=admit_future,
             )
         )
-        self._wakeup.set()
-        handle = await admit_future
+        handle: RequestHandle | None = None
         finished = False
         try:
+            handle = await admit_future
             while True:
                 item = await queue.get()
                 if item is _SENTINEL:
@@ -204,15 +223,30 @@ class AsyncCoopEngine:
                 if finished:
                     break
         finally:
-            if not finished and self._runner is not None and not self._stop.is_set():
-                self._runner.cancel(handle)
-                self._wakeup.set()
+            if not finished:
+                if (
+                    handle is None
+                    and admit_future.done()
+                    and not admit_future.cancelled()
+                ):
+                    with suppress(BaseException):
+                        handle = admit_future.result()
+                runner = self._runner
+                if (
+                    handle is not None
+                    and runner is not None
+                    and not self._stop.is_set()
+                ):
+                    runner.cancel(handle)
+                    self._wakeup.set()
 
     def _owner_loop(self) -> None:
         runner: CoopOfflineRunner | None = None
         try:
             runner = CoopOfflineRunner(self._config)
             self._runner = runner
+            with self._state_lock:
+                self._accepting = True
         except BaseException as error:
             self._init_error = error
             self._ready.set()
@@ -229,10 +263,14 @@ class AsyncCoopEngine:
                 elif not self._stop.is_set() and self._commands.empty():
                     self._wakeup.wait(timeout=0.05)
         except BaseException as error:
-            self._fatal_error = error
+            with self._state_lock:
+                self._fatal_error = error
+                self._accepting = False
             logger.exception("AsyncCoopEngine owner loop failed")
             self._fail_pending(error)
         finally:
+            with self._state_lock:
+                self._accepting = False
             self._fail_pending(RuntimeError("AsyncCoopEngine closed"))
             self._runner = None
             try:
@@ -241,7 +279,7 @@ class AsyncCoopEngine:
                 logger.exception("Failed to close CoopOfflineRunner on shutdown")
 
     def _drain_commands(self, runner: CoopOfflineRunner) -> None:
-        while True:
+        for _ in range(self._max_commands_per_tick):
             try:
                 cmd = self._commands.get_nowait()
             except Empty:

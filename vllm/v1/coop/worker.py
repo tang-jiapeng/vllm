@@ -200,7 +200,7 @@ class CoopMultiModelWorker:
             use_vmm = False
 
         layouts = {}
-        transient_peak = 0
+        slot_peaks: list[int] = []
         graph_reserve = 0
         for model_id, slot in self.slots.items():
             runner = slot.model_runner
@@ -219,11 +219,14 @@ class CoopMultiModelWorker:
                     graph_reserve += runner.profile_cudagraph_memory()
             # Track allocated activation delta; safety_margin_bytes absorbs
             # caching-allocator reservation growth checked after KV init/warmup.
-            transient_peak = max(
-                transient_peak,
-                stats["allocated_bytes.all.peak"]
-                - stats["allocated_bytes.all.current"],
+            slot_peaks.append(
+                stats["allocated_bytes.all.peak"] - stats["allocated_bytes.all.current"]
             )
+        # Spatial co-execution can overlap up to two slots' transient peaks.
+        if config.spatial_mode != "off" and len(slot_peaks) >= 2:
+            transient_peak = sum(sorted(slot_peaks, reverse=True)[:2])
+        else:
+            transient_peak = max(slot_peaks, default=0)
 
         validate_shared_mamba_ssu(
             (slot.spec, layouts[model_id][0].values())
@@ -365,36 +368,53 @@ class CoopMultiModelWorker:
 
     def _probe_spatial_coexecution(self) -> tuple[float, float]:
         slot_a, slot_b = tuple(self.slots.values())[:2]
-        stream_a = self._slot_stream(slot_a)
-        stream_b = self._slot_stream(slot_b)
-        prefill_tokens = min(64, slot_a.model_runner.max_num_tokens)
-        decode_tokens = 1
 
-        def run_pair(*, concurrent: bool) -> float:
-            start = torch.Event(device=self.device, enable_timing=True)
-            end_a = torch.Event(device=self.device, enable_timing=True)
-            end_b = torch.Event(device=self.device, enable_timing=True)
-            torch.accelerator.synchronize(self.device)
-            with use_slot_context(slot_a.spec, slot_a.lane_id), stream_a:
-                start.record(stream_a)
-                slot_a.model_runner._dummy_run(prefill_tokens, skip_eplb=True)
-                end_a.record(stream_a)
-            with use_slot_context(slot_b.spec, slot_b.lane_id), stream_b:
-                if concurrent:
-                    stream_b.wait_event(start)
-                else:
-                    stream_b.wait_stream(stream_a)
-                slot_b.model_runner._dummy_run(decode_tokens, skip_eplb=True)
-                end_b.record(stream_b)
-            end_a.synchronize()
-            end_b.synchronize()
-            return max(start.elapsed_time(end_a), start.elapsed_time(end_b))
+        def probe_direction(
+            prefill_slot: WorkerModelSlot, decode_slot: WorkerModelSlot
+        ) -> tuple[float, float]:
+            stream_p = self._slot_stream(prefill_slot)
+            stream_d = self._slot_stream(decode_slot)
+            prefill_tokens = min(256, prefill_slot.model_runner.max_num_tokens)
+            decode_tokens = 1
 
-        run_pair(concurrent=False)
-        run_pair(concurrent=True)
-        serial = sorted(run_pair(concurrent=False) for _ in range(3))[1]
-        concurrent = sorted(run_pair(concurrent=True) for _ in range(3))[1]
-        return serial, concurrent
+            def run_pair(*, concurrent: bool) -> float:
+                start = torch.Event(device=self.device, enable_timing=True)
+                end_p = torch.Event(device=self.device, enable_timing=True)
+                end_d = torch.Event(device=self.device, enable_timing=True)
+                torch.accelerator.synchronize(self.device)
+                with (
+                    use_slot_context(prefill_slot.spec, prefill_slot.lane_id),
+                    stream_p,
+                ):
+                    start.record(stream_p)
+                    prefill_slot.model_runner._dummy_run(prefill_tokens, skip_eplb=True)
+                    end_p.record(stream_p)
+                with (
+                    use_slot_context(decode_slot.spec, decode_slot.lane_id),
+                    stream_d,
+                ):
+                    if concurrent:
+                        stream_d.wait_event(start)
+                    else:
+                        stream_d.wait_stream(stream_p)
+                    decode_slot.model_runner._dummy_run(decode_tokens, skip_eplb=True)
+                    end_d.record(stream_d)
+                end_p.synchronize()
+                end_d.synchronize()
+                return max(start.elapsed_time(end_p), start.elapsed_time(end_d))
+
+            run_pair(concurrent=False)
+            run_pair(concurrent=True)
+            serial = sorted(run_pair(concurrent=False) for _ in range(3))[1]
+            concurrent = sorted(run_pair(concurrent=True) for _ in range(3))[1]
+            return serial, concurrent
+
+        ab = probe_direction(slot_a, slot_b)
+        ba = probe_direction(slot_b, slot_a)
+        # Gate conservatively on the slower direction so both pairings win.
+        speedup_ab = ab[0] / ab[1] if ab[1] > 0 else 0.0
+        speedup_ba = ba[0] / ba[1] if ba[1] > 0 else 0.0
+        return ab if speedup_ab <= speedup_ba else ba
 
     def _capture_slot_graphs(self, slot: WorkerModelSlot, limit: int) -> None:
         model_id = slot.spec.model_id

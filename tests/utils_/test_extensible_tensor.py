@@ -260,6 +260,32 @@ def test_shrinkable_tensor_preserves_prefix_and_releases_tail_granules() -> None
         assert int(et.segment_view(0)[:g].min().item()) == 42
         assert int(et.segment_view(1)[:g].min().item()) == 99
         assert torch.count_nonzero(et.segment_view(0)[g : 2 * g]) == 0
+
+        # If unmap fails mid-way, already-unmapped granules stay removed from
+        # both _mapped_granules and _handles.
+        real_driver = et._buffer._driver
+        unmap_calls = 0
+
+        class _FailSecondUnmap:
+            def __getattr__(self, name):
+                return getattr(real_driver, name)
+
+            def unmap(self, ptr: int, size: int) -> None:
+                nonlocal unmap_calls
+                unmap_calls += 1
+                if unmap_calls == 2:
+                    raise RuntimeError("simulated unmap failure")
+                real_driver.unmap(ptr, size)
+
+        et._buffer._driver = _FailSecondUnmap()
+        try:
+            with pytest.raises(RuntimeError, match="simulated unmap failure"):
+                et.shrink_segments_([g, g])
+            handle_granules = {off // g for _, off, _ in et._buffer._handles}
+            assert handle_granules == et._buffer._mapped_granules
+            assert len(handle_granules) == 3
+        finally:
+            et._buffer._driver = real_driver
     finally:
         et.free()
 

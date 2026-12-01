@@ -16,19 +16,36 @@ from typing import Any
 from uuid import uuid4
 
 import yaml
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
-from vllm.v1.coop.async_engine import AsyncCoopEngine
+from vllm.v1.coop.async_engine import AsyncCoopEngine, CoopQueueFullError
 from vllm.v1.coop.config import CoopConfig, SlotSpec
 
 
+def _openai_error(
+    status_code: int, message: str, error_type: str = "invalid_request_error"
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": {
+                "message": message,
+                "type": error_type,
+                "code": status_code,
+            }
+        },
+    )
+
+
 class _CompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model: str
     prompt: str | list[int]
     max_tokens: int = Field(default=64, gt=0)
@@ -41,14 +58,19 @@ class _CompletionRequest(BaseModel):
 
 
 class _ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     role: str
     content: str
 
 
 class _ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     model: str
     messages: list[_ChatMessage] = Field(min_length=1)
-    max_tokens: int = Field(default=64, gt=0)
+    max_tokens: int | None = Field(default=None, gt=0)
+    max_completion_tokens: int | None = Field(default=None, gt=0)
     temperature: float = Field(default=0.0, ge=0.0)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
     seed: int | None = None
@@ -143,8 +165,12 @@ def load_coop_config(path: str | Path) -> CoopConfig:
 def _sampling_params(
     req: _CompletionRequest | _ChatCompletionRequest,
 ) -> SamplingParams:
+    if isinstance(req, _ChatCompletionRequest):
+        max_tokens = req.max_completion_tokens or req.max_tokens or 64
+    else:
+        max_tokens = req.max_tokens
     return SamplingParams(
-        max_tokens=req.max_tokens,
+        max_tokens=max_tokens,
         temperature=req.temperature,
         top_p=req.top_p,
         seed=req.seed,
@@ -156,9 +182,10 @@ def _sampling_params(
     )
 
 
-def _check_model(engine: AsyncCoopEngine, model_id: str) -> None:
+def _check_model(engine: AsyncCoopEngine, model_id: str) -> JSONResponse | None:
     if model_id not in engine.model_ids:
-        raise HTTPException(status_code=404, detail=f"Model {model_id!r} not found")
+        return _openai_error(404, f"Model {model_id!r} not found")
+    return None
 
 
 def build_coop_app(
@@ -217,8 +244,12 @@ def build_coop_app(
 
     @app.post("/v1/completions", response_model=None)
     async def completions(req: _CompletionRequest) -> Any:
-        _check_model(engine, req.model)
-        params = _sampling_params(req)
+        if (err := _check_model(engine, req.model)) is not None:
+            return err
+        try:
+            params = _sampling_params(req)
+        except (ValueError, VLLMValidationError) as error:
+            return _openai_error(400, str(error))
         req_id = f"cmpl-{uuid4().hex}"
         created = int(time.time())
 
@@ -244,8 +275,18 @@ def build_coop_app(
                             ],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
-                except (ValueError, VLLMValidationError) as error:
-                    yield f"data: {json.dumps({'error': str(error)})}\n\n"
+                except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
+                    err_body = {
+                        "error": {
+                            "message": str(error),
+                            "type": (
+                                "rate_limit_error"
+                                if isinstance(error, CoopQueueFullError)
+                                else "invalid_request_error"
+                            ),
+                        }
+                    }
+                    yield f"data: {json.dumps(err_body)}\n\n"
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -256,10 +297,12 @@ def build_coop_app(
                 req.model, req.prompt, params, request_id=req_id
             ):
                 final = out
+        except CoopQueueFullError as error:
+            return _openai_error(429, str(error), "rate_limit_error")
         except (ValueError, VLLMValidationError) as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
+            return _openai_error(400, str(error))
         if final is None:
-            raise HTTPException(status_code=503, detail="Request cancelled")
+            return _openai_error(503, "Request cancelled", "server_error")
         choice = final.outputs[0]
         prompt_tokens = len(final.prompt_token_ids or ())
         completion_tokens = len(choice.token_ids)
@@ -284,14 +327,17 @@ def build_coop_app(
 
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(req: _ChatCompletionRequest) -> Any:
-        _check_model(engine, req.model)
+        if (err := _check_model(engine, req.model)) is not None:
+            return err
         try:
+            params = _sampling_params(req)
             prompt = await engine.render_chat(
                 req.model, [m.model_dump() for m in req.messages]
             )
+        except CoopQueueFullError as error:
+            return _openai_error(429, str(error), "rate_limit_error")
         except (ValueError, VLLMValidationError) as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
-        params = _sampling_params(req)
+            return _openai_error(400, str(error))
         req_id = f"chatcmpl-{uuid4().hex}"
         created = int(time.time())
 
@@ -322,8 +368,18 @@ def build_coop_app(
                             ],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
-                except (ValueError, VLLMValidationError) as error:
-                    yield f"data: {json.dumps({'error': str(error)})}\n\n"
+                except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
+                    err_body = {
+                        "error": {
+                            "message": str(error),
+                            "type": (
+                                "rate_limit_error"
+                                if isinstance(error, CoopQueueFullError)
+                                else "invalid_request_error"
+                            ),
+                        }
+                    }
+                    yield f"data: {json.dumps(err_body)}\n\n"
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -334,10 +390,12 @@ def build_coop_app(
                 req.model, prompt, params, request_id=req_id
             ):
                 final = out
+        except CoopQueueFullError as error:
+            return _openai_error(429, str(error), "rate_limit_error")
         except (ValueError, VLLMValidationError) as error:
-            raise HTTPException(status_code=400, detail=str(error)) from error
+            return _openai_error(400, str(error))
         if final is None:
-            raise HTTPException(status_code=503, detail="Request cancelled")
+            return _openai_error(503, "Request cancelled", "server_error")
         choice = final.outputs[0]
         prompt_tokens = len(final.prompt_token_ids or ())
         completion_tokens = len(choice.token_ids)

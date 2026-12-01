@@ -99,6 +99,31 @@ class _PendingSlotStep:
     raw_output: ModelRunnerOutput | AsyncModelRunnerOutput
     cleaned_count: int
     is_prefill: bool = False
+    uses_graph: bool = False
+
+
+def _step_may_replay_graph(
+    scheduler: Scheduler,
+    worker_slot: WorkerModelSlot,
+    scheduled: SchedulerOutput,
+) -> bool:
+    """Mirror native decode_graph_eligible conservatively for shared-pool safety."""
+    if not worker_slot.graph_captured or not scheduled.total_num_scheduled_tokens:
+        return False
+    if len(scheduled.num_scheduled_tokens) > worker_slot.captured_decode_max_reqs:
+        return False
+    for req_id, tokens in scheduled.num_scheduled_tokens.items():
+        req = scheduler.requests.get(req_id)
+        if req is None:
+            return True
+        prior_computed = req.num_computed_tokens - tokens
+        # Native runner treats both decode and 1-token prompt continuations as
+        # decode-graph eligible (see GPUModelRunner._prepare_inputs).
+        is_decode = prior_computed >= req.num_prompt_tokens
+        is_one_token_ext = tokens == 1 and prior_computed > 0
+        if not (is_decode or is_one_token_ext):
+            return False
+    return True
 
 
 def _count_decode_and_prefill(
@@ -260,12 +285,18 @@ class CoopEngineCore:
             self._memory_controller is not None
             and self._worker.slots[model_id].memory.state is SlotState.IDLE_RECLAIMED
         ):
-            self._memory_controller.wake(
-                self.slots,
-                slot,
-                monotonic(),
-                in_flight_models=self._in_flight_models,
-            )
+            try:
+                self._memory_controller.wake(
+                    self.slots,
+                    slot,
+                    monotonic(),
+                    in_flight_models=self._in_flight_models,
+                )
+            except ValueError:
+                raise
+            except BaseException as error:
+                self._fail(error)
+                raise
             scheduler = slot.scheduler
 
         external_id = request.request_id
@@ -409,11 +440,15 @@ class CoopEngineCore:
             )
             self._next_step_id += 1
             is_prefill = num_prefill_tokens > 0
+            uses_graph = _step_may_replay_graph(scheduler, worker_slot, scheduled)
             wait_for_stream = None
             if self._in_flight:
                 prev = self._in_flight[-1]
+                # Slots share the process-global CUDA/HIP Graph pool; never
+                # overlap two Graph replays concurrently across streams.
                 complementary = (
                     prev.is_prefill != is_prefill
+                    and not (prev.uses_graph and uses_graph)
                     and prev.scheduled.total_num_scheduled_tokens > 0
                     and scheduled.total_num_scheduled_tokens > 0
                 )
@@ -430,7 +465,13 @@ class CoopEngineCore:
             )
         self._in_flight.append(
             _PendingSlotStep(
-                model_id, slot, scheduled, raw_output, len(cleaned), is_prefill
+                model_id,
+                slot,
+                scheduled,
+                raw_output,
+                len(cleaned),
+                is_prefill,
+                uses_graph,
             )
         )
         self._in_flight_models.add(model_id)

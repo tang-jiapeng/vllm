@@ -15,7 +15,9 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.coop import AsyncCoopEngine, CoopConfig, SlotSpec
+from vllm.v1.coop.async_engine import CoopQueueFullError, _resolve_admit
 from vllm.v1.coop.serving import build_coop_app, load_coop_config
+from vllm.v1.coop.slot import RequestHandle
 
 pytestmark = [
     pytest.mark.skip_global_cleanup,
@@ -179,6 +181,30 @@ def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tm
                     "/v1/completions", json={"model": "nope", "prompt": "hello"}
                 )
                 assert missing.status_code == 404
+                assert "error" in missing.json()
+
+                # Unsupported OpenAI fields are rejected instead of ignored.
+                extra = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "model-a",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "n": 2,
+                    },
+                )
+                assert extra.status_code == 422
+
+                # Invalid SamplingParams (e.g. empty stop string) return 400.
+                bad_stop = await client.post(
+                    "/v1/completions",
+                    json={
+                        "model": "model-a",
+                        "prompt": "hello",
+                        "stop": [""],
+                    },
+                )
+                assert bad_stop.status_code == 400
+                assert "error" in bad_stop.json()
 
                 resp_a, resp_b = await asyncio.gather(
                     client.post(
@@ -195,7 +221,7 @@ def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tm
                         json={
                             "model": "model-b",
                             "messages": [{"role": "user", "content": "hello"}],
-                            "max_tokens": 4,
+                            "max_completion_tokens": 3,
                             "ignore_eos": True,
                         },
                     ),
@@ -203,7 +229,7 @@ def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tm
                 assert resp_a.status_code == 200
                 assert resp_a.json()["usage"]["completion_tokens"] == 4
                 assert resp_b.status_code == 200
-                assert resp_b.json()["usage"]["completion_tokens"] == 4
+                assert resp_b.json()["usage"]["completion_tokens"] == 3
 
                 sse_resp = await client.post(
                     "/v1/completions",
@@ -224,5 +250,54 @@ def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tm
                     "model-a",
                     "model-b",
                 }
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu_test
+def test_async_coop_engine_cancels_resolved_admit_and_enforces_backpressure():
+    class _FakeSlot:
+        model_id = "a"
+
+    class _FakeConfig:
+        slots = (_FakeSlot(),)
+
+    class _FakeRunner:
+        def __init__(self) -> None:
+            self.cancelled: list[RequestHandle] = []
+
+        def cancel(self, handle: RequestHandle) -> bool:
+            self.cancelled.append(handle)
+            return True
+
+    async def run() -> None:
+        engine = AsyncCoopEngine(_FakeConfig(), max_pending_commands=1)  # type: ignore[arg-type]
+        runner = _FakeRunner()
+        engine._runner = runner  # type: ignore[assignment]
+        engine._accepting = True
+
+        params = SamplingParams(temperature=0.0, max_tokens=2, ignore_eos=True)
+        gen = engine.generate("a", "hello", params)
+        task = asyncio.create_task(anext(gen))
+        await asyncio.sleep(0)
+
+        # Second command exceeds max_pending_commands=1.
+        with pytest.raises(CoopQueueFullError):
+            await anext(engine.generate("a", "second", params))
+
+        # Resolve admission and immediately cancel task before it resumes.
+        cmd = engine._commands.get_nowait()
+        handle = RequestHandle("a", 0, "ext", "int")
+        _resolve_admit(cmd.admit_future, handle, runner, engine._wakeup)  # type: ignore[union-attr,arg-type]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert runner.cancelled == [handle]
+
+        # Closing transitions _accepting=False so new enqueues fail immediately.
+        engine._accepting = False
+        engine._stop.set()
+        with pytest.raises(RuntimeError, match="closed"):
+            await anext(engine.generate("a", "after", params))
 
     asyncio.run(run())
