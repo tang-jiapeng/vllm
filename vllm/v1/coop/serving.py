@@ -135,8 +135,22 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         engine_kwargs.setdefault("stream_interval", 1)
 
         use_graph = entry.get("cudagraph_decode_only", True)
+        use_compile = bool(entry.get("torch_compile", False))
         use_encoder_graph = bool(entry.get("cudagraph_mm_encoder", False))
-        if use_graph:
+        cg_mode_name = entry.get("cudagraph_mode")
+        if use_compile:
+            engine_kwargs["enforce_eager"] = False
+            resolved_cg = (
+                CUDAGraphMode[cg_mode_name.upper()]
+                if isinstance(cg_mode_name, str)
+                else CUDAGraphMode.FULL_AND_PIECEWISE
+            )
+            compilation = CompilationConfig(
+                mode=CompilationMode.VLLM_COMPILE,
+                cudagraph_mode=resolved_cg,
+                cudagraph_mm_encoder=use_encoder_graph,
+            )
+        elif use_graph:
             engine_kwargs["enforce_eager"] = False
             max_seqs = int(engine_kwargs["max_num_seqs"])
             compilation = CompilationConfig(

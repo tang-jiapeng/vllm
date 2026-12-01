@@ -157,8 +157,8 @@ def test_coop_rejects_different_gpu_selections(make_config):
         (
             "compilation_config",
             "mode",
-            CompilationMode.VLLM_COMPILE,
-            "does not support torch.compile",
+            CompilationMode.STOCK_TORCH_COMPILE,
+            "CompilationMode.NONE or VLLM_COMPILE",
         ),
         (
             "compilation_config",
@@ -205,8 +205,20 @@ def test_coop_accepts_per_slot_decode_graph_and_async_pipeline(make_config):
     bad_cfg = make_config()
     bad_cfg.model_config.enforce_eager = False
     bad_cfg.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
-    with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
+    with pytest.raises(ValueError, match="VLLM_COMPILE"):
         CoopConfig((SlotSpec("a", bad_cfg),), 8 << 30)
+
+    compile_cfg = make_config()
+    compile_cfg.model_config.enforce_eager = False
+    compile_cfg.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    compile_cfg.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    ok_compile = CoopConfig(
+        (SlotSpec("a", compile_cfg), SlotSpec("b", eager_cfg)),
+        device_soft_limit_bytes=8 << 30,
+        async_pipeline=True,
+        graph_pool_mode="per_slot",
+    )
+    assert ok_compile.graph_pool_mode == "per_slot"
 
     with pytest.raises(ValueError, match="shared_vmm"):
         CoopConfig(

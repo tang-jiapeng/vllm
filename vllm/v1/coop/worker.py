@@ -13,7 +13,9 @@ import numpy as np
 import torch
 
 from vllm import envs
-from vllm.config import CUDAGraphMode, set_current_vllm_config
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+from vllm.compilation.cuda_graph import CUDAGraphWrapper
+from vllm.config import CompilationMode, CUDAGraphMode, set_current_vllm_config
 from vllm.distributed.parallel_state import (
     cleanup_dist_env_and_memory,
     model_parallel_is_initialized,
@@ -150,6 +152,23 @@ class CoopMultiModelWorker:
             torch.set_float32_matmul_precision, torch.get_float32_matmul_precision()
         )
         torch.set_float32_matmul_precision(envs.VLLM_FLOAT32_MATMUL_PRECISION)
+
+        if any(
+            spec.vllm_config.compilation_config.mode != CompilationMode.NONE
+            for spec in config.slots
+        ):
+            dynamo_cfg = torch._dynamo.config
+            prev_cache_limit = dynamo_cfg.cache_size_limit
+            prev_accum_limit = dynamo_cfg.accumulated_cache_size_limit
+            min_limit = 64 * len(config.slots)
+
+            def _restore_dynamo_limits() -> None:
+                dynamo_cfg.cache_size_limit = prev_cache_limit
+                dynamo_cfg.accumulated_cache_size_limit = prev_accum_limit
+
+            self._cleanup.callback(_restore_dynamo_limits)
+            dynamo_cfg.cache_size_limit = max(prev_cache_limit, min_limit)
+            dynamo_cfg.accumulated_cache_size_limit = max(prev_accum_limit, min_limit)
 
         self._cleanup.enter_context(first.kernel_config.ir_op_priority.set_priority())
         self._cleanup.enter_context(
@@ -476,11 +495,24 @@ class CoopMultiModelWorker:
             raise ValueError(f"Coop slot {model_id!r} has no CUDA Graphs to capture")
 
         with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
+            if slot.graph_pool is not None:
+                wrappers: list[CUDAGraphWrapper | BreakableCUDAGraphWrapper] = [
+                    *CUDAGraphWrapper._all_instances,
+                    *BreakableCUDAGraphWrapper._all_instances,
+                ]
+                for wrapper in wrappers:
+                    if wrapper.vllm_config is slot.spec.vllm_config:
+                        wrapper.graph_pool = slot.graph_pool
             torch.accelerator.reset_peak_memory_stats(self.device)
             start = perf_counter()
             slot.graph_capture_bytes = runner.capture_model(lock_current_lane_only=True)
             slot.graph_capture_seconds = perf_counter() - start
-            slot.graph_captured = bool(manager.graphs)
+            has_piecewise = (
+                manager.cudagraph_mode.has_piecewise_cudagraphs()
+                or manager.cudagraph_mode == CUDAGraphMode.FULL
+            )
+            slot.has_piecewise_graphs = has_piecewise
+            slot.graph_captured = bool(manager.graphs) or has_piecewise
             decode_reqs = [
                 desc.num_reqs if desc.num_reqs is not None else desc.num_tokens
                 for desc in manager.graphs
@@ -678,6 +710,7 @@ class CoopMultiModelWorker:
             if released_graph:
                 current_workspace_manager().unlock_lane(slot.lane_id)
                 slot.graph_captured = False
+                slot.has_piecewise_graphs = False
                 slot.captured_decode_max_reqs = 0
                 slot.graph_capture_bytes = 0
                 slot.graph_capture_seconds = 0.0
@@ -775,6 +808,7 @@ class CoopMultiModelWorker:
         runner.fast_prefill = None
         current_workspace_manager().unlock_lane(slot.lane_id)
         slot.graph_captured = False
+        slot.has_piecewise_graphs = False
         slot.captured_decode_max_reqs = 0
         slot.graph_capture_bytes = 0
         slot.graph_capture_seconds = 0.0

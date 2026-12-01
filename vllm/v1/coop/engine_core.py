@@ -169,6 +169,8 @@ def _step_may_replay_graph(
     """Mirror native decode_graph_eligible conservatively for shared-pool safety."""
     if not worker_slot.graph_captured or not scheduled.total_num_scheduled_tokens:
         return False
+    if worker_slot.has_piecewise_graphs:
+        return True
     if len(scheduled.num_scheduled_tokens) > worker_slot.captured_decode_max_reqs:
         return False
     for req_id, tokens in scheduled.num_scheduled_tokens.items():

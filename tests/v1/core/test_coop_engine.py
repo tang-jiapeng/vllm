@@ -593,7 +593,9 @@ def test_coop_peer_chunking_preserves_cleanup_and_graph_encoder_guard(
         req_ext.num_computed_tokens = 2  # prior_computed = 1 after 1-token step
         scheduler.requests["ext-1"] = req_ext
         fake_worker_slot = SimpleNamespace(
-            graph_captured=True, captured_decode_max_reqs=4
+            graph_captured=True,
+            has_piecewise_graphs=False,
+            captured_decode_max_reqs=4,
         )
         fake_sched_out = SimpleNamespace(
             total_num_scheduled_tokens=1,
@@ -605,6 +607,24 @@ def test_coop_peer_chunking_preserves_cleanup_and_graph_encoder_guard(
                 scheduler,
                 fake_worker_slot,  # type: ignore[arg-type]
                 fake_sched_out,  # type: ignore[arg-type]
+            )
+            is True
+        )
+        piecewise_slot = SimpleNamespace(
+            graph_captured=True,
+            has_piecewise_graphs=True,
+            captured_decode_max_reqs=4,
+        )
+        prefill_sched_out = SimpleNamespace(
+            total_num_scheduled_tokens=16,
+            num_scheduled_tokens={"ext-1": 16},
+            scheduled_encoder_inputs={},
+        )
+        assert (
+            _step_may_replay_graph(
+                scheduler,
+                piecewise_slot,  # type: ignore[arg-type]
+                prefill_sched_out,  # type: ignore[arg-type]
             )
             is True
         )

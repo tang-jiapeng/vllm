@@ -447,8 +447,13 @@ class CudaGraphManager:
         """
         self.graphs.clear()
         self._graphs_captured = False
-        if self.breakable_cg_runner is not None:
-            BreakableCUDAGraphWrapper.clear_all_graphs()
+        wrappers: list[CUDAGraphWrapper | BreakableCUDAGraphWrapper] = [
+            *CUDAGraphWrapper._all_instances,
+            *BreakableCUDAGraphWrapper._all_instances,
+        ]
+        for wrapper in wrappers:
+            if wrapper.vllm_config is self.vllm_config:
+                wrapper.clear_graphs()
 
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
@@ -1078,9 +1083,13 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
                 # Create the breakable runner before the wrapper pool swap so
                 # its pool is covered as well.
                 manager.init_breakable_cg_runner(runner.model)
-            all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
-                BreakableCUDAGraphWrapper._all_instances
-            )
+            candidate_wrappers: list[CUDAGraphWrapper | BreakableCUDAGraphWrapper] = [
+                *CUDAGraphWrapper._all_instances,
+                *BreakableCUDAGraphWrapper._all_instances,
+            ]
+            all_wrappers = [
+                w for w in candidate_wrappers if w.vllm_config is runner.vllm_config
+            ]
             for wrapper in all_wrappers:
                 original_pools[id(wrapper)] = wrapper.graph_pool
                 wrapper.graph_pool = throwaway_pool
@@ -1108,9 +1117,8 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
             compilation_counter.num_gpu_runner_capture_triggers = saved_capture_triggers
-            CUDAGraphWrapper.clear_all_graphs()
-            BreakableCUDAGraphWrapper.clear_all_graphs()
             for wrapper in all_wrappers:
+                wrapper.clear_graphs()
                 if id(wrapper) in original_pools:
                     wrapper.graph_pool = original_pools[id(wrapper)]
             # Drop the speculator's cudagraph managers; the real

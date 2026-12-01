@@ -211,16 +211,28 @@ def _unsupported_configuration(cfg: VllmConfig) -> str | None:
     mm = model.multimodal_config
     if mm is not None and mm.enable_mm_embeds:
         return "Coop does not support precomputed multimodal embeddings"
-    if compilation.mode != CompilationMode.NONE:
-        return "Coop does not support torch.compile"
+    if compilation.mode not in (CompilationMode.NONE, CompilationMode.VLLM_COMPILE):
+        return "Coop supports only CompilationMode.NONE or VLLM_COMPILE"
     if model.enforce_eager:
         if compilation.cudagraph_mode != CUDAGraphMode.NONE:
             return "enforce_eager requires CUDAGraphMode.NONE"
     elif compilation.cudagraph_mode not in (
         CUDAGraphMode.NONE,
+        CUDAGraphMode.PIECEWISE,
+        CUDAGraphMode.FULL,
         CUDAGraphMode.FULL_DECODE_ONLY,
+        CUDAGraphMode.FULL_AND_PIECEWISE,
     ):
-        return "Coop supports only CUDAGraphMode.NONE or FULL_DECODE_ONLY"
+        return f"Coop does not support cudagraph_mode={compilation.cudagraph_mode}"
+    elif (
+        compilation.mode == CompilationMode.NONE
+        and compilation.cudagraph_mode.has_piecewise_cudagraphs()
+        and not compilation.use_breakable_cudagraph
+    ):
+        return (
+            "Piecewise CUDA Graphs require CompilationMode.VLLM_COMPILE or "
+            "use_breakable_cudagraph=True"
+        )
     if model.max_model_len <= 0 or model.original_max_model_len == -1:
         return "Coop requires a fixed positive max_model_len"
     if (
