@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.v1.coop.config import SlotSpec
+    from vllm.v1.coop.kv_cache import CommittedBlockGate
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -39,6 +42,7 @@ class SlotMemory:
     state: SlotState = SlotState.SERVING
     backend: CacheBackend = "static"
     physical_cache_bytes: int = 0
+    initial_cache_bytes: int = 0
     reserved_cache_bytes: int = 0
     min_committed_blocks: int = 0
     idle_since_monotonic: float | None = None
@@ -64,16 +68,18 @@ class WorkerModelSlot:
     graph_capture_seconds: float = 0.0
     graph_capture_bytes: int = 0
     captured_decode_max_reqs: int = 0
+    last_step_end_event: "torch.Event | None" = None
     memory: SlotMemory = field(default_factory=SlotMemory)
 
 
 @dataclass
 class EngineModelSlot:
-    """Engine-owned scheduler and request namespace."""
+    """Engine-owned scheduler, committed-block gate, and request namespace."""
 
     spec: "SlotSpec"
     scheduler: "Scheduler"
     generation: int = 0
+    committed_block_gate: "CommittedBlockGate | None" = None
 
 
 @dataclass(frozen=True)

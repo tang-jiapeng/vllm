@@ -21,20 +21,29 @@ from vllm.ir import enable_torch_wrap
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import set_assigned_physical_gpu_ids
+from vllm.utils.extensible_tensor import granule_size
+from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_file_store_init_method
 from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.coop.config import CoopConfig, SlotSpec
 from vllm.v1.coop.kv_cache import (
+    commit_vmm_growth,
     get_slot_cache_budgets,
+    plan_extensible_cache,
     plan_slot_kv_cache,
     prepare_slot_cache_layout,
+    split_slot_cache_budget,
     validate_shared_mamba_ssu,
 )
+from vllm.v1.coop.memory import DeviceMemory, GlobalMemoryLedger
 from vllm.v1.coop.slot import WorkerModelSlot
 from vllm.v1.coop.telemetry import AsyncStepTimer, StepTelemetry
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
+from vllm.v1.worker.utils import clear_layer_kv_caches
 from vllm.v1.worker.workspace import (
+    current_workspace_manager,
     init_workspace_manager,
     is_workspace_lane_locked,
     is_workspace_manager_initialized,
@@ -44,6 +53,7 @@ from vllm.v1.worker.workspace import (
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
 logger = init_logger(__name__)
 _runtime_lock = Lock()
@@ -74,6 +84,10 @@ class CoopMultiModelWorker:
         self._cleanup = ExitStack()
         self._cleanup.callback(_runtime_lock.release)
         self.slots: dict[str, WorkerModelSlot] = {}
+        self.ledger: GlobalMemoryLedger | None = None
+        self._cache_layouts: dict[
+            str, tuple[dict[str, KVCacheLayerConfig], list[KVCacheGroup]]
+        ] = {}
         try:
             if (
                 torch.distributed.is_initialized()
@@ -167,15 +181,32 @@ class CoopMultiModelWorker:
                 self.slots[spec.model_id] = slot
 
     def _initialize_kv_caches(self, config: CoopConfig) -> None:
+        elastic = config.elastic_mode != "static"
+        use_vmm = elastic and config.elastic_backend != "rebuild"
+        if use_vmm and (reason := vmm_unavailable_reason()) is not None:
+            if config.elastic_backend == "vmm":
+                raise ValueError(f"Coop VMM cache unavailable: {reason}")
+            logger.info("Coop using rebuild cache backend: %s", reason)
+            use_vmm = False
+
         layouts = {}
         transient_peak = 0
+        graph_reserve = 0
         for model_id, slot in self.slots.items():
             runner = slot.model_runner
             with use_slot_context(slot.spec, slot.lane_id):
-                layouts[model_id] = prepare_slot_cache_layout(slot.spec, runner)
+                layouts[model_id] = prepare_slot_cache_layout(
+                    slot.spec, runner, prefer_block_compact=use_vmm
+                )
                 torch.accelerator.reset_peak_memory_stats(self.device)
                 runner.profile_run()
                 _, _, stats = self._log_memory(f"profile {model_id!r}")
+                if (
+                    elastic
+                    and slot.spec.vllm_config.compilation_config.cudagraph_mode
+                    != CUDAGraphMode.NONE
+                ):
+                    graph_reserve += runner.profile_cudagraph_memory()
             # Track allocated activation delta; safety_margin_bytes absorbs
             # caching-allocator reservation growth checked after KV init/warmup.
             transient_peak = max(
@@ -189,17 +220,71 @@ class CoopMultiModelWorker:
             for model_id, slot in self.slots.items()
         )
         torch.accelerator.empty_cache()
-        free, total, _ = self._log_memory("before KV allocation")
-        budgets = get_slot_cache_budgets(
-            config,
-            free_bytes=free,
-            total_bytes=total,
-            transient_peak_bytes=transient_peak,
-        )
+        free, total, stats = self._log_memory("before KV allocation")
         limit = min(config.device_soft_limit_bytes, total)
+        sample = DeviceMemory(
+            free,
+            total,
+            stats["allocated_bytes.all.current"],
+            stats["reserved_bytes.all.current"],
+        )
+        initial_blocks: dict[str, int] = {}
+        if elastic:
+            self.ledger = GlobalMemoryLedger(
+                sample,
+                device_soft_limit_bytes=config.device_soft_limit_bytes,
+                non_cache_resident_bytes=sample.used_bytes + graph_reserve,
+                transient_peak_bytes=transient_peak,
+                safety_margin_bytes=config.safety_margin_bytes,
+            )
+            budgets = split_slot_cache_budget(config, self.ledger.cache_budget)
+            if use_vmm:
+                try:
+                    granule = granule_size(torch.accelerator.current_device_index())
+                    for model_id, slot in self.slots.items():
+                        with use_slot_context(slot.spec, slot.lane_id):
+                            (
+                                slot.kv_cache_config,
+                                slot.scheduler_kv_cache_config,
+                                initial_blocks[model_id],
+                                slot.memory.min_committed_blocks,
+                            ) = plan_extensible_cache(
+                                slot.spec,
+                                *layouts[model_id],
+                                capacity_bytes=self.ledger.cache_budget,
+                                initial_bytes=budgets[model_id],
+                                device=self.device,
+                                granule=granule,
+                            )
+                except ValueError as error:
+                    if config.elastic_backend == "vmm":
+                        raise ValueError(
+                            f"Coop VMM cache unavailable: {error}"
+                        ) from error
+                    logger.info("Coop using rebuild cache backend: %s", error)
+                    initial_blocks.clear()
+        else:
+            budgets = get_slot_cache_budgets(
+                config,
+                free_bytes=free,
+                total_bytes=total,
+                transient_peak_bytes=transient_peak,
+            )
+            self.ledger = GlobalMemoryLedger(
+                sample,
+                device_soft_limit_bytes=config.device_soft_limit_bytes,
+                non_cache_resident_bytes=sample.used_bytes,
+                transient_peak_bytes=transient_peak,
+                safety_margin_bytes=config.safety_margin_bytes,
+            )
 
         # Check each model's minimum capacity before allocating any of the caches.
         for model_id, slot in self.slots.items():
+            if initial_blocks:
+                slot.memory.backend = "vmm"
+                continue
+            if elastic:
+                slot.memory.backend = "rebuild"
             with use_slot_context(slot.spec, slot.lane_id):
                 slot.kv_cache_config, slot.scheduler_kv_cache_config = (
                     plan_slot_kv_cache(slot.spec, *layouts[model_id], budgets[model_id])
@@ -208,7 +293,16 @@ class CoopMultiModelWorker:
         torch.accelerator.reset_peak_memory_stats(self.device)
         for model_id, slot in self.slots.items():
             with use_slot_context(slot.spec, slot.lane_id):
-                self._allocate_slot_cache(slot, budgets[model_id])
+                self._allocate_slot_cache(
+                    slot,
+                    budgets[model_id],
+                    committed_blocks=initial_blocks.get(model_id),
+                )
+            if self.ledger is not None:
+                self.ledger.reserve_slot(model_id, slot.memory.physical_cache_bytes)
+            slot.memory.initial_cache_bytes = slot.memory.physical_cache_bytes
+        if elastic:
+            self._cache_layouts = layouts
         self._check_memory_limit("after KV allocation", limit)
 
         for model_id, slot in self.slots.items():
@@ -271,26 +365,159 @@ class CoopMultiModelWorker:
             if manager is not None:
                 manager.release_graphs()
 
-    def _allocate_slot_cache(self, slot: WorkerModelSlot, budget: int) -> None:
+    def release_slot_cache(self, model_id: str) -> None:
+        slot = self.slots[model_id]
+        if slot.last_step_end_event is not None:
+            slot.last_step_end_event.synchronize()
+        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+            if (cache := slot.model_runner.extensible_kv_cache) is not None:
+                cache.commit(0, shrink=True)
+                cache.warmup_committable_blocks = 0
+            else:
+                self._drop_rebuild_cache(slot)
+            slot.memory.physical_cache_bytes = 0
+
+    def cache_bytes_for_blocks(self, model_id: str, blocks: int) -> int:
+        slot = self.slots[model_id]
+        if (cache := slot.model_runner.extensible_kv_cache) is not None:
+            return cache.physical_bytes_for(min(blocks, cache.capacity_blocks))
+        config = slot.kv_cache_config
+        assert config is not None
+        (stage,) = config.pipeline_stages
+        size = blocks * stage.bytes_per_block
+        return round_up(size, 4096) if current_platform.is_rocm() else size
+
+    def device_memory(self) -> DeviceMemory:
+        free, total = torch.accelerator.get_memory_info(self.device)
+        return DeviceMemory(
+            free,
+            total,
+            torch.accelerator.memory_allocated(self.device),
+            torch.accelerator.memory_reserved(self.device),
+        )
+
+    def grow_vmm_cache(
+        self, model_id: str, budget: int, limit: int, *, min_blocks: int = 0
+    ) -> int:
+        slot = self.slots[model_id]
+        cache = slot.model_runner.extensible_kv_cache
+        assert cache is not None
+        blocks = cache.blocks_within(budget)
+        if blocks < min_blocks:
+            raise ValueError(
+                f"Coop slot {model_id!r} needs {min_blocks} committed KV blocks "
+                f"but {budget} bytes can back only {blocks}"
+            )
+        if blocks <= cache.num_committed_blocks:
+            return cache.num_committed_blocks
+        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+            torch.accelerator.empty_cache()
+            free, total = torch.accelerator.get_memory_info(self.device)
+            delta = cache.physical_bytes_for(blocks) - cache.physical_bytes
+            if total - free + delta > limit:
+                raise ValueError(
+                    f"Coop slot {model_id!r} VMM growth exceeds device limit"
+                )
+            commit_vmm_growth(cache, blocks)
+            cache.warmup_committable_blocks = blocks
+            slot.memory.physical_cache_bytes = cache.physical_bytes
+        return blocks
+
+    def shrink_vmm_cache(self, model_id: str, target_blocks: int) -> int:
+        """Non-destructively uncommit tail granules past `target_blocks`."""
+        slot = self.slots[model_id]
+        cache = slot.model_runner.extensible_kv_cache
+        assert cache is not None
+        if target_blocks >= cache.num_committed_blocks:
+            return 0
+        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+            freed = cache.shrink_committed(target_blocks)
+            cache.warmup_committable_blocks = cache.num_committed_blocks
+            slot.memory.physical_cache_bytes = cache.physical_bytes
+        return freed
+
+    def rebuild_slot_cache(self, model_id: str, budget: int, limit: int) -> None:
+        slot = self.slots[model_id]
+        with use_slot_context(slot.spec, slot.lane_id), self._compute_stream:
+            torch.accelerator.empty_cache()
+            free, total = torch.accelerator.get_memory_info(self.device)
+            if total - free + budget > limit:
+                raise ValueError(f"Coop slot {model_id!r} rebuild exceeds device limit")
+            slot.kv_cache_config, slot.scheduler_kv_cache_config = plan_slot_kv_cache(
+                slot.spec, *self._cache_layouts[model_id], budget
+            )
+            try:
+                torch.accelerator.reset_peak_memory_stats(self.device)
+                self._allocate_slot_cache(slot, budget)
+                _warmup_slot(slot)
+                self._check_memory_limit(f"rebuild {model_id!r}", limit)
+                if (
+                    slot.spec.vllm_config.compilation_config.cudagraph_mode
+                    != CUDAGraphMode.NONE
+                ):
+                    self._capture_slot_graphs(slot, limit)
+            except BaseException:
+                torch.accelerator.synchronize(self.device)
+                self._drop_rebuild_cache(slot)
+                slot.memory.physical_cache_bytes = 0
+                raise
+
+    def _drop_rebuild_cache(self, slot: WorkerModelSlot) -> None:
+        runner = slot.model_runner
+        if runner.cudagraph_manager is not None:
+            runner.cudagraph_manager.release_graphs()
+            runner.cudagraph_manager = None
+        runner.fast_prefill = None
+        current_workspace_manager().unlock_lane(slot.lane_id)
+        slot.graph_captured = False
+        slot.captured_decode_max_reqs = 0
+        slot.graph_capture_bytes = 0
+        slot.graph_capture_seconds = 0.0
+        runner.kv_caches.clear()
+        runner.kv_caches_by_layer.clear()
+        runner.attn_groups.clear()
+        runner.replayssm_block_copy_tensors.clear()
+        runner.kv_block_zeroer = None
+        if hasattr(runner.model_state, "_mamba_ctx"):
+            runner.model_state._mamba_ctx = None
+        clear_layer_kv_caches(runner.model.modules())
+        torch.accelerator.empty_cache()
+
+    def _allocate_slot_cache(
+        self, slot: WorkerModelSlot, budget: int, *, committed_blocks: int | None = None
+    ) -> None:
         runner = slot.model_runner
         cache = slot.kv_cache_config
         assert cache is not None
-        runner.initialize_kv_cache(cache)
+        runner.initialize_kv_cache(
+            cache,
+            extensible=committed_blocks is not None,
+            shrinkable=committed_blocks is not None,
+        )
         if cache.needs_kv_cache_zeroing:
             runner._init_kv_zero_meta()
 
-        # Multiple layer views and tensor descriptors can share one allocation.
-        storage_bytes = {}
-        for tensor in runner.kv_caches:
-            storage = tensor.untyped_storage()
-            storage_bytes[storage.data_ptr()] = storage.nbytes()
-        backing_bytes = sum(storage_bytes.values())
+        if committed_blocks is None:
+            # Multiple layer views and tensor descriptors can share one allocation.
+            storage_bytes = {}
+            for tensor in runner.kv_caches:
+                storage = tensor.untyped_storage()
+                storage_bytes[storage.data_ptr()] = storage.nbytes()
+            backing_bytes = sum(storage_bytes.values())
+        else:
+            extensible = runner.extensible_kv_cache
+            assert extensible is not None
+            extensible.commit(committed_blocks)
+            extensible.warmup_committable_blocks = committed_blocks
+            backing_bytes = extensible.physical_bytes
+            slot.memory.reserved_cache_bytes = extensible.buffer.capacity_bytes
         model_id = slot.spec.model_id
         if backing_bytes > budget:
             raise ValueError(
                 f"Coop slot {model_id!r} allocated {backing_bytes} KV cache bytes "
                 f"with a budget of {budget} bytes"
             )
+        slot.memory.physical_cache_bytes = backing_bytes
         logger.info(
             "Coop slot %r KV cache: layout=%s, group_block_sizes=%s, blocks=%d, "
             "backing_bytes=%d, budget_bytes=%d",
@@ -361,6 +588,10 @@ class CoopMultiModelWorker:
                     set_graph_stats(output.model_runner_output.cudagraph_stats)
                 elif isinstance(output, ModelRunnerOutput):
                     set_graph_stats(output.cudagraph_stats)
+            if slot.memory.backend != "static":
+                if slot.last_step_end_event is None:
+                    slot.last_step_end_event = torch.Event(device=self.device)
+                slot.last_step_end_event.record()
         assert isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput))
         return output
 
