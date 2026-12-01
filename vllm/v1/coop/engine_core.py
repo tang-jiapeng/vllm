@@ -133,7 +133,11 @@ def _step_may_replay_graph(
     scheduled: SchedulerOutput,
 ) -> bool:
     """Mirror native decode_graph_eligible conservatively for shared-pool safety."""
-    if not worker_slot.graph_captured or not scheduled.total_num_scheduled_tokens:
+    if (
+        not worker_slot.graph_captured
+        or not scheduled.total_num_scheduled_tokens
+        or scheduled.scheduled_encoder_inputs
+    ):
         return False
     if len(scheduled.num_scheduled_tokens) > worker_slot.captured_decode_max_reqs:
         return False
@@ -184,6 +188,7 @@ class CoopEngineCore:
         self._next_slot_index = 0
         self._scheduling_policy = config.scheduling_policy
         self._graph_pool_mode = config.graph_pool_mode
+        self._peer_aware_chunk_tokens = config.peer_aware_chunk_tokens
         if not config.async_pipeline or len(self._slot_order) <= 1:
             self._pipeline_depth = 1
         elif config.spatial_mode != "off":
@@ -295,12 +300,11 @@ class CoopEngineCore:
             or params.max_tokens is None
             or request.pooling_params is not None
             or request.lora_request is not None
-            or request.mm_features
             or request.prompt_embeds is not None
             or request.resumable
             or request.abort_immediately
         ):
-            raise ValueError("Coop requires a single text generation request")
+            raise ValueError("Coop requires a single generation request")
         if params.structured_outputs is not None:
             raise ValueError("Coop does not support structured outputs")
         if params.sampling_type == SamplingType.RANDOM:
@@ -557,6 +561,43 @@ class CoopEngineCore:
                 return
             self._launch_slot(slot)
 
+    def _has_peer_decoding(self, model_id: str) -> bool:
+        for other_id, pending in self._in_flight.items():
+            if other_id != model_id and not pending.is_prefill:
+                return True
+        for other_id, other_slot in self.slots.items():
+            if other_id == model_id:
+                continue
+            if any(
+                req.num_computed_tokens >= req.num_prompt_tokens
+                for req in other_slot.scheduler.running
+            ):
+                return True
+        return False
+
+    def _schedule_slot(self, model_id: str, scheduler: Scheduler) -> SchedulerOutput:
+        limit = self._peer_aware_chunk_tokens
+        if (
+            limit is None
+            or not scheduler.scheduler_config.enable_chunked_prefill
+            or not self._has_peer_decoding(model_id)
+        ):
+            return scheduler.schedule()
+
+        orig_budget = scheduler.max_num_scheduled_tokens
+        clamped = min(orig_budget, limit)
+        if clamped >= orig_budget:
+            return scheduler.schedule()
+        try:
+            scheduler.max_num_scheduled_tokens = clamped
+            scheduled = scheduler.schedule()
+        finally:
+            scheduler.max_num_scheduled_tokens = orig_budget
+        if scheduled.total_num_scheduled_tokens == 0 and scheduler.has_requests():
+            # Fallback to full budget if an atomic multimodal item exceeds limit.
+            return scheduler.schedule()
+        return scheduled
+
     def _launch_slot(self, slot: EngineModelSlot) -> None:
         model_id = slot.spec.model_id
         worker_slot = self._worker.slots[model_id]
@@ -564,7 +605,7 @@ class CoopEngineCore:
         pipelined = bool(self._in_flight)
         with use_slot_context(slot.spec, worker_slot.lane_id):
             schedule_start = monotonic()
-            scheduled = scheduler.schedule()
+            scheduled = self._schedule_slot(model_id, scheduler)
             schedule_ms = (monotonic() - schedule_start) * 1_000
             num_decode_reqs, num_prefill_tokens = _count_decode_and_prefill(
                 scheduler, scheduled

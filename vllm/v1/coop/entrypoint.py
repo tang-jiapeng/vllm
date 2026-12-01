@@ -5,15 +5,17 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from traceback import clear_frames
+from typing import Any
 
 from msgspec.structs import replace
 
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import TokensPrompt
+from vllm.inputs import EngineInput, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers import renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
+from vllm.renderers.params import ChatParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.engine_core import CoopEngineCore, CoopStepResult
@@ -53,6 +55,40 @@ def _abort_all_requests(output_processor: OutputProcessor) -> None:
     )
 
 
+def render_slot_chat(
+    renderer: Any,
+    model_config: Any,
+    messages: list[Any],
+    *,
+    add_generation_prompt: bool = True,
+) -> str | EngineInput:
+    """Render text or multimodal chat messages using a slot's renderer."""
+    has_structured_content = any(
+        not isinstance(msg.get("content", ""), str) for msg in messages
+    )
+    if model_config.supports_multimodal_inputs or has_structured_content:
+        _, (eng_input,) = renderer.render_chat(
+            [messages],
+            ChatParams(
+                chat_template_kwargs={"add_generation_prompt": add_generation_prompt}
+            ),
+        )
+        return eng_input
+    tokenizer = renderer.tokenizer
+    if tokenizer is not None and getattr(tokenizer, "chat_template", None):
+        rendered = tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+        )
+        assert isinstance(rendered, str)
+        return rendered
+    lines = [f"{msg.get('role', 'user')}: {msg.get('content', '')}" for msg in messages]
+    if add_generation_prompt:
+        lines.append("assistant:")
+    return "\n".join(lines)
+
+
 @dataclass
 class _FrontendSlot:
     input_processor: InputProcessor
@@ -87,14 +123,32 @@ class CoopOfflineRunner:
             self._close_after_error(error)
             raise
 
+    def render_chat(
+        self,
+        model_id: str,
+        messages: list[Any],
+        *,
+        add_generation_prompt: bool = True,
+    ) -> str | EngineInput:
+        """Render text or multimodal chat messages for `model_id`."""
+        if model_id not in self._slots:
+            raise KeyError(f"Unknown model_id {model_id!r}")
+        slot = self._slots[model_id]
+        return render_slot_chat(
+            slot.input_processor.renderer,
+            slot.input_processor.model_config,
+            messages,
+            add_generation_prompt=add_generation_prompt,
+        )
+
     def add_request(
         self,
         model_id: str,
         request_id: str,
-        prompt: str | list[int] | TokensPrompt,
+        prompt: str | list[int] | TokensPrompt | TextPrompt | EngineInput,
         sampling_params: SamplingParams,
     ) -> RequestHandle:
-        """Enqueue one text prompt or an explicit list of token IDs."""
+        """Enqueue one text, token-ID, or multimodal prompt."""
         self._engine.check_admission(model_id)
         # InputProcessor deep-copies params for generation and tokenizer updates.
         sampling_params = replace(sampling_params, skip_clone=False)
@@ -107,22 +161,29 @@ class CoopOfflineRunner:
             sampling_params.stop or sampling_params.bad_words
         ):
             raise ValueError("Stop strings and bad words require a tokenizer")
-        if isinstance(prompt, list):
-            native_prompt: str | TokensPrompt = TokensPrompt(
-                prompt_token_ids=list(prompt)
-            )
+        if isinstance(prompt, dict) and prompt.get("type") in (
+            "token",
+            "multimodal",
+            "embeds",
+        ):
+            rendered: Any = prompt
         else:
-            native_prompt = prompt
-
-        (rendered,) = renderer.render_cmpl(
-            [parse_model_prompt(model_config, native_prompt)]
-        )
+            if isinstance(prompt, list):
+                native_prompt: Any = TokensPrompt(prompt_token_ids=list(prompt))
+            else:
+                native_prompt = prompt
+            (rendered,) = renderer.render_cmpl(
+                [parse_model_prompt(model_config, native_prompt)]
+            )
         request = processor.process_inputs(
             request_id, rendered, sampling_params, supported_tasks=("generate",)
         )
-        # All Coop tokens go through the text embedding, including those on
-        # multimodal model architectures with a larger tokenizer vocabulary.
-        if model_config.is_multimodal_model:
+        # Text-only slots on multimodal architectures route tokens through the
+        # text embedding; reject out-of-vocab placeholder IDs in that mode.
+        if (
+            model_config.is_multimodal_model
+            and not model_config.supports_multimodal_inputs
+        ):
             assert request.prompt_token_ids is not None
             if max(request.prompt_token_ids) >= model_config.get_vocab_size():
                 raise VLLMValidationError(
