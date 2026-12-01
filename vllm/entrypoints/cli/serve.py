@@ -60,10 +60,44 @@ class ServeSubcommand(CLISubcommand):
         if getattr(args, "coop_config", None):
             from vllm.v1.coop.serving import serve_coop_config
 
+            unsupported = [
+                flag
+                for flag, active in (
+                    ("--headless", getattr(args, "headless", False)),
+                    ("--grpc", getattr(args, "grpc", False)),
+                    (
+                        "--enable-ssl-refresh",
+                        getattr(args, "enable_ssl_refresh", False),
+                    ),
+                    (
+                        "--tensor-parallel-size > 1",
+                        getattr(args, "tensor_parallel_size", 1) > 1,
+                    ),
+                    (
+                        "--pipeline-parallel-size > 1",
+                        getattr(args, "pipeline_parallel_size", 1) > 1,
+                    ),
+                    (
+                        "--data-parallel-size > 1",
+                        getattr(args, "data_parallel_size", 1) > 1,
+                    ),
+                )
+                if active
+            ]
+            if unsupported:
+                raise ValueError(
+                    f"--coop-config does not support {', '.join(unsupported)}"
+                )
             serve_coop_config(
                 args.coop_config,
                 host=args.host or "0.0.0.0",
                 port=args.port,
+                api_keys=getattr(args, "api_key", None),
+                ssl_keyfile=getattr(args, "ssl_keyfile", None),
+                ssl_certfile=getattr(args, "ssl_certfile", None),
+                ssl_ca_certs=getattr(args, "ssl_ca_certs", None),
+                ssl_cert_reqs=getattr(args, "ssl_cert_reqs", 0),
+                ssl_ciphers=getattr(args, "ssl_ciphers", None),
             )
             return
 

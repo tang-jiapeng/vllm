@@ -255,13 +255,20 @@ def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tm
                 assert metrics_resp.status_code == 200
                 assert "text/plain" in metrics_resp.headers["content-type"]
                 assert 'vllm_coop_slot_kv_bytes{model="model-a"}' in metrics_resp.text
+                # Both the JSON (4 tok) and SSE (3 tok) completions are counted.
                 assert (
-                    'vllm_coop_requests_total{model="model-a"} 1' in metrics_resp.text
+                    'vllm_coop_requests_total{model="model-a"} 2' in metrics_resp.text
+                )
+                assert (
+                    'vllm_coop_completion_tokens_total{model="model-a"} 7'
+                    in metrics_resp.text
                 )
                 assert "vllm_coop_vmm_compactions_total" in metrics_resp.text
                 assert "vllm_coop_spatial_ooo_completions_total" in metrics_resp.text
 
-                # Verify zero-copy intra-process CoopPipeline over AsyncCoopEngine.
+                # Verify zero-copy intra-process CoopPipeline over AsyncCoopEngine,
+                # including DELTA params normalized to FINAL_ONLY so text isn't cut.
+                from vllm.sampling_params import RequestOutputKind
                 from vllm.v1.coop import CoopPipeline, PipelineStage
 
                 pipeline = CoopPipeline(
@@ -269,7 +276,10 @@ def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tm
                         PipelineStage(
                             "model-a",
                             SamplingParams(
-                                temperature=0.0, max_tokens=3, ignore_eos=True
+                                temperature=0.0,
+                                max_tokens=3,
+                                ignore_eos=True,
+                                output_kind=RequestOutputKind.DELTA,
                             ),
                         ),
                         PipelineStage(
@@ -289,18 +299,81 @@ def test_coop_http_serving_routes_models_and_loads_config(tiny_serving_model, tm
 
 
 @pytest.mark.cpu_test
-def test_vllm_serve_cli_parses_coop_config():
+def test_vllm_serve_cli_forwards_auth_tls_and_rejects_unsupported_flags(monkeypatch):
     from vllm.entrypoints.cli.serve import ServeSubcommand
     from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.v1.coop import serving
 
     parser = FlexibleArgumentParser()
     subparsers = parser.add_subparsers(dest="subparser")
     ServeSubcommand().subparser_init(subparsers)
+
+    captured: dict[str, object] = {}
+
+    def fake_serve(config_path, **kwargs):
+        captured["config_path"] = config_path
+        captured.update(kwargs)
+
+    monkeypatch.setattr(serving, "serve_coop_config", fake_serve)
     parsed = parser.parse_args(
-        ["serve", "--coop-config", "coop.yaml", "--port", "9000"]
+        [
+            "serve",
+            "--coop-config",
+            "coop.yaml",
+            "--port",
+            "9000",
+            "--api-key",
+            "secret-key",
+            "--ssl-certfile",
+            "cert.pem",
+            "--ssl-keyfile",
+            "key.pem",
+        ]
     )
-    assert parsed.coop_config == "coop.yaml"
-    assert parsed.port == 9000
+    ServeSubcommand.cmd(parsed)
+    assert captured["config_path"] == "coop.yaml"
+    assert captured["port"] == 9000
+    assert captured["api_keys"] == ["secret-key"]
+    assert captured["ssl_certfile"] == "cert.pem"
+    assert captured["ssl_keyfile"] == "key.pem"
+
+    bad = parser.parse_args(["serve", "--coop-config", "coop.yaml", "--headless"])
+    with pytest.raises(ValueError, match="--headless"):
+        ServeSubcommand.cmd(bad)
+
+
+@pytest.mark.cpu_test
+def test_coop_pipeline_rejects_incomplete_or_aborted_stage():
+    from vllm.outputs import CompletionOutput, RequestOutput
+    from vllm.v1.coop import CoopPipeline, PipelineStage
+
+    class _PartialAsyncEngine:
+        async def generate(self, model_id, prompt, params, *, request_id=None):
+            yield RequestOutput(
+                request_id=request_id or "r",
+                prompt="hi",
+                prompt_token_ids=[1],
+                prompt_logprobs=None,
+                outputs=[CompletionOutput(0, "partial", [2], None, None)],
+                finished=False,
+            )
+
+    downstream_called = False
+
+    def should_not_run(out):
+        nonlocal downstream_called
+        downstream_called = True
+        return out.outputs[0].text
+
+    pipeline = CoopPipeline(
+        [
+            PipelineStage("a", SamplingParams(max_tokens=2), transform=should_not_run),
+            PipelineStage("b", SamplingParams(max_tokens=2)),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="cancelled or did not finish"):
+        asyncio.run(pipeline.arun(_PartialAsyncEngine(), "hi"))  # type: ignore[arg-type]
+    assert downstream_called is False
 
 
 @pytest.mark.cpu_test

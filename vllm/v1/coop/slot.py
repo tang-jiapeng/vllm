@@ -55,6 +55,7 @@ class SlotMemory:
     min_committed_blocks: int = 0
     idle_since_monotonic: float | None = None
     offloaded_weight_bytes: int = 0
+    needs_graph_recapture: bool = False
     last_rebalance_monotonic: float = 0.0
 
     def transition(self, target: SlotState) -> None:

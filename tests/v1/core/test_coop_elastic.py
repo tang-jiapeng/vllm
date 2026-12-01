@@ -372,7 +372,8 @@ def test_vmm_prefix_caching_compaction_and_weight_offload_parity(
         gate_a = slot_a.committed_block_gate
         assert gate_a is not None
 
-        # 1. Reclaim idle "b" and offload its weights to CPU; verify ledger credit.
+        # 1. Reclaim idle "b" and offload its weights to CPU; verify ledger credit
+        # and verify shared buffers remain intact on peer slot "a".
         avail_before_reclaim = runner.memory_ledger().available_cache_bytes
         controller.reclaim(slot_b)
         avail_after_reclaim = runner.memory_ledger().available_cache_bytes
@@ -383,39 +384,64 @@ def test_vmm_prefix_caching_compaction_and_weight_offload_parity(
             == avail_after_reclaim + freed_weights
         )
         assert runner.elastic_stats().weight_offload_count == 1
+        model_a = runner._engine._worker.slots["a"].model_runner.model
+        assert all(b.numel() > 0 for b in model_a.buffers() if b.device.type == "cuda")
+
+        # Verify soft-limit wake failure rolls back atomically so retry succeeds.
+        with pytest.raises(ValueError, match="soft limit"):
+            runner._engine._worker.wake_slot_weights("b", limit=1)
+        assert (
+            runner._engine._worker.slots["b"].memory.state
+            is SlotState.WEIGHTS_OFFLOADED
+        )
+        assert runner._engine._worker.slots["b"].memory.offloaded_weight_bytes == (
+            freed_weights
+        )
 
         # Grow slot "a" across multiple VMM granules so we can pin a tail block.
         controller.extend(slot_a)
         cache_a = runner._engine._worker.slots["a"].model_runner.extensible_kv_cache
         assert cache_a is not None
         min_bytes = cache_a.physical_bytes_for(cache_a.min_committed_blocks + 3)
-        if cache_a.physical_bytes > min_bytes:
-            # 2. Populate prefix cache on "a", then fragment by allocating a live
-            # request on a high-index block while freeing low-index blocks.
-            pool_a = slot_a.scheduler.kv_cache_manager.block_pool
-            # Move low blocks to the back of the free queue temporarily so the
-            # next request allocates near the tail, then return low blocks free.
-            boundary = cache_a.blocks_within(min_bytes)
-            low_free = [b for b in pool_a.blocks[1:boundary] if b.ref_cnt == 0]
-            pool_a.touch(low_free)
-            h_frag = runner.add_request("a", "frag", shared_prompt, params)
-            runner.step()  # prefills into high-index blocks
-            # Free the temporary low blocks so only the high-index request pins tail.
-            pool_a.free_blocks(low_free)
+        assert cache_a.physical_bytes > min_bytes
 
-            freed_vmm = controller.shrink_active(slot_a)
-            assert freed_vmm > 0
-            assert runner.elastic_stats().compaction_count >= 1
-            assert runner.elastic_stats().compacted_blocks >= 1
-            compacted_out = {
-                item.handle: list(item.output.outputs[0].token_ids)
-                for item in runner.run_until_complete()
-            }
-            assert compacted_out[h_frag] == ref_out["a"]
+        # 2. Fragment by allocating a live request on high-index blocks while
+        # freeing low-index blocks; verify zero-temp-buffer GPU compaction.
+        pool_a = slot_a.scheduler.kv_cache_manager.block_pool
+        boundary = cache_a.blocks_within(min_bytes)
+        low_free = [b for b in pool_a.blocks[1:boundary] if b.ref_cnt == 0]
+        pool_a.touch(low_free)
+        h_frag = runner.add_request("a", "frag", shared_prompt, params)
+        runner.step()  # prefills into high-index blocks
+        pool_a.free_blocks(low_free)
 
-        # 3. Run a second request with the same prefix on "a" (prefix cache path)
-        # and wake offloaded slot "b" transparently; verify exact parity.
+        freed_vmm = controller.shrink_active(slot_a)
+        assert freed_vmm > 0
+        assert runner.elastic_stats().compaction_count >= 1
+        assert runner.elastic_stats().compacted_blocks >= 1
+        compacted_out = {
+            item.handle: list(item.output.outputs[0].token_ids)
+            for item in runner.run_until_complete()
+        }
+        assert compacted_out[h_frag] == ref_out["a"]
+
+        # 3. Run two identical-prefix requests on "a" to assert actual prefix
+        # cache hits, and wake offloaded slot "b" on retry with exact parity.
+        h_a1 = runner.add_request("a", "prefix-seed", shared_prompt, params)
+        seed_out = {
+            item.handle: list(item.output.outputs[0].token_ids)
+            for item in runner.run_until_complete()
+        }
+        assert seed_out[h_a1] == ref_out["a"]
+        assert len(pool_a.cached_block_hash_to_block) >= 2
+
         h_a2 = runner.add_request("a", "prefix-hit", shared_prompt, params)
+        req_a2 = slot_a.scheduler.requests[h_a2.internal_request_id]
+        computed_blocks, num_computed, *_ = (
+            slot_a.scheduler.kv_cache_manager.get_computed_blocks(req_a2)
+        )
+        assert num_computed >= 16 and len(computed_blocks.blocks[0]) >= 1
+
         h_b = runner.add_request("b", "wake-weights", shared_prompt, params)
         assert runner.elastic_stats().weight_wake_count == 1
         assert avail_before_reclaim >= 0

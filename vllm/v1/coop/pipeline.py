@@ -11,9 +11,12 @@ from time import monotonic
 from typing import TYPE_CHECKING, TypeAlias
 from uuid import uuid4
 
+from msgspec.structs import replace
+
 from vllm.inputs import EngineInput, TextPrompt, TokensPrompt
 from vllm.outputs import RequestOutput
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.v1.engine import FinishReason
 
 if TYPE_CHECKING:
     from vllm.v1.coop.async_engine import AsyncCoopEngine
@@ -23,10 +26,18 @@ PromptInput: TypeAlias = str | list[int] | TokensPrompt | TextPrompt | EngineInp
 
 
 def _default_transform(output: RequestOutput) -> PromptInput:
-    choice = output.outputs[0]
-    if choice.text:
-        return choice.text
-    return list(choice.token_ids)
+    # Default handoff passes decoded text so heterogeneous tokenizers stay valid;
+    # callers needing raw token ID handoff should provide an explicit transform.
+    return output.outputs[0].text
+
+
+def _is_completed_ok(output: RequestOutput | None) -> bool:
+    return (
+        output is not None
+        and output.finished
+        and bool(output.outputs)
+        and output.outputs[0].finish_reason != str(FinishReason.ABORT)
+    )
 
 
 @dataclass(frozen=True)
@@ -75,7 +86,12 @@ class CoopPipeline:
         *,
         request_prefix: str | None = None,
     ) -> PipelineResult:
-        """Execute all stages synchronously on `CoopOfflineRunner`."""
+        """Execute all stages synchronously on an idle `CoopOfflineRunner`."""
+        if runner.has_unfinished_requests():
+            raise ValueError(
+                "CoopPipeline.run() requires an idle CoopOfflineRunner; use "
+                "arun() with AsyncCoopEngine for concurrent workloads"
+            )
         prefix = request_prefix or f"pipe-{uuid4().hex[:8]}"
         t0 = monotonic()
         prompt: PromptInput = initial_prompt
@@ -83,9 +99,13 @@ class CoopPipeline:
         for idx, stage in enumerate(self.stages):
             stage_start = monotonic()
             req_id = f"{prefix}-s{idx}"
-            handle = runner.add_request(
-                stage.model_id, req_id, prompt, stage.sampling_params
+            # Force FINAL_ONLY so DELTA stages never truncate handoff text.
+            stage_params = replace(
+                stage.sampling_params,
+                output_kind=RequestOutputKind.FINAL_ONLY,
+                skip_clone=False,
             )
+            handle = runner.add_request(stage.model_id, req_id, prompt, stage_params)
             terminal: RequestOutput | None = None
             while terminal is None:
                 for item in runner.step():
@@ -95,10 +115,13 @@ class CoopPipeline:
                         terminal = item.output
                         break
                 if terminal is None and not runner.has_unfinished_requests():
-                    raise RuntimeError(
-                        f"CoopPipeline stage {idx} ({stage.model_id!r}) ended "
-                        "without a terminal output"
-                    )
+                    break
+            if not _is_completed_ok(terminal):
+                raise RuntimeError(
+                    f"CoopPipeline stage {idx} ({stage.model_id!r}) did not "
+                    "complete normally"
+                )
+            assert terminal is not None
             results.append(
                 StageResult(
                     model_id=stage.model_id,
@@ -130,15 +153,22 @@ class CoopPipeline:
         for idx, stage in enumerate(self.stages):
             stage_start = monotonic()
             req_id = f"{prefix}-s{idx}"
+            stage_params = replace(
+                stage.sampling_params,
+                output_kind=RequestOutputKind.FINAL_ONLY,
+                skip_clone=False,
+            )
             terminal: RequestOutput | None = None
             async for out in engine.generate(
-                stage.model_id, prompt, stage.sampling_params, request_id=req_id
+                stage.model_id, prompt, stage_params, request_id=req_id
             ):
                 terminal = out
-            if terminal is None:
+            if not _is_completed_ok(terminal):
                 raise RuntimeError(
-                    f"CoopPipeline stage {idx} ({stage.model_id!r}) was cancelled"
+                    f"CoopPipeline stage {idx} ({stage.model_id!r}) was "
+                    "cancelled or did not finish"
                 )
+            assert terminal is not None
             results.append(
                 StageResult(
                     model_id=stage.model_id,

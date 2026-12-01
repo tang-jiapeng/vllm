@@ -382,7 +382,11 @@ class VMMKVPoolController:
         return freed
 
     def shrink_active(
-        self, slot: EngineModelSlot, *, allow_compact: bool = True
+        self,
+        slot: EngineModelSlot,
+        *,
+        allow_compact: bool = True,
+        bytes_needed: int | None = None,
     ) -> int:
         """Non-destructively reclaim unused tail VMM granules from an active slot."""
         if not self._allow_active_shrink:
@@ -397,7 +401,9 @@ class VMMKVPoolController:
 
         min_floor = self._min_protected_blocks(slot, cache)
         target = gate.reclaimable_tail_target(min_floor, self._active_headroom_blocks)
-        if allow_compact and self._allow_tail_compaction:
+        plain_freed = max(0, cache.physical_bytes - cache.physical_bytes_for(target))
+        need_more = bytes_needed is None or plain_freed < bytes_needed
+        if allow_compact and self._allow_tail_compaction and need_more:
             pool = slot.scheduler.kv_cache_manager.block_pool
             live_count = sum(
                 1 for blk in pool.blocks[1 : gate.committed_blocks] if blk.ref_cnt > 0
@@ -539,7 +545,7 @@ class VMMKVPoolController:
                     min_blocks=mem.min_committed_blocks,
                 )
                 gate.resize(blocks)
-                if was_offloaded:
+                if was_offloaded or mem.needs_graph_recapture:
                     self._worker.recapture_slot_graphs(name, limit)
         except BaseException:
             if mem.physical_cache_bytes:
@@ -607,6 +613,24 @@ class VMMKVPoolController:
             if remaining <= 0:
                 return reclaimed_idle
 
+        if remaining > 0 and self._weight_elasticity == "sleep_cpu":
+            weight_donors = sorted(
+                (
+                    slot
+                    for slot in slots.values()
+                    if slot is not target
+                    and slot.spec.model_id not in excluded
+                    and self._memory(slot).state is SlotState.IDLE_RECLAIMED
+                    and not slot.scheduler.has_requests()
+                ),
+                key=lambda s: s.spec.model_id,
+            )
+            for donor in weight_donors:
+                freed = self.offload_weights(donor)
+                remaining -= freed
+                if remaining <= 0:
+                    return reclaimed_idle
+
         if remaining > 0 and self._allow_active_shrink:
             # Active VMM tail shrinking only touches ref_cnt==0 tail blocks and
             # synchronizes before unmapping, so in-flight and warm-idle peers stay safe;
@@ -631,7 +655,9 @@ class VMMKVPoolController:
             )
             for donor in active_donors:
                 freed = self.shrink_active(
-                    donor, allow_compact=donor.spec.model_id not in excluded
+                    donor,
+                    allow_compact=donor.spec.model_id not in excluded,
+                    bytes_needed=remaining,
                 )
                 remaining -= freed
                 if remaining <= 0:

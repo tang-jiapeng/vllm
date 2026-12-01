@@ -9,6 +9,7 @@ from time import perf_counter
 from traceback import clear_frames
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from vllm import envs
@@ -41,7 +42,11 @@ from vllm.v1.coop.slot import WorkerModelSlot
 from vllm.v1.coop.telemetry import AsyncStepTimer, SpatialStats, StepTelemetry
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
-from vllm.v1.worker.utils import clear_layer_kv_caches
+from vllm.v1.worker.utils import (
+    _block_copy_runs,
+    _copy_runs_kernel,
+    clear_layer_kv_caches,
+)
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
     init_workspace_manager,
@@ -594,13 +599,41 @@ class CoopMultiModelWorker:
         cache = runner.extensible_kv_cache
         assert cache is not None
         with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
-            src_t = torch.tensor(src_ids, dtype=torch.long, device=self.device)
-            dst_t = torch.tensor(dst_ids, dtype=torch.long, device=self.device)
             committed = cache.num_committed_blocks
-            for seg_idx, stride in enumerate(cache.segment_strides):
-                raw = cache.buffer.segment_view(seg_idx)
-                blocks_view = raw[: committed * stride].view(committed, stride)
-                blocks_view.index_copy_(0, dst_t, blocks_view.index_select(0, src_t))
+            block_views = [
+                cache.buffer.segment_view(seg_idx)[: committed * stride].view(
+                    committed, stride
+                )
+                for seg_idx, stride in enumerate(cache.segment_strides)
+            ]
+            if self.device.type == "cuda" and block_views:
+                # Copy directly via native zero-temp-buffer Triton block-copy
+                # kernel (src_ids and dst_ids are strictly disjoint).
+                from vllm.triton_utils import tl, triton
+
+                block_ids = np.asarray([src_ids, dst_ids], dtype=np.int64)
+                assert not np.intersect1d(*block_ids).size
+                runs = np.concatenate(
+                    [_block_copy_runs(blocks, block_ids) for blocks in block_views],
+                    axis=1,
+                )
+                bits = int(np.bitwise_or.reduce(runs, axis=None))
+                word_bytes = min(8, bits & -bits)
+                runs[2] //= word_bytes
+                block = 4096
+                grid = (runs.shape[1], triton.cdiv(int(runs[2].max()), block))
+                _copy_runs_kernel[grid](
+                    torch.from_numpy(runs).to(self.device, non_blocking=True),
+                    runs.shape[1],
+                    WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[
+                        word_bytes
+                    ],
+                    BLOCK=block,
+                )
+            else:
+                for blocks_view in block_views:
+                    for src_id, dst_id in zip(src_ids, dst_ids):
+                        blocks_view[dst_id].copy_(blocks_view[src_id])
             for req_id, updated_ids in req_block_updates.items():
                 req_index = runner.req_states.req_id_to_index.get(req_id)
                 if req_index is not None:
@@ -611,7 +644,7 @@ class CoopMultiModelWorker:
                 runner.block_tables.apply_staged_writes()
 
     def offload_slot_weights(self, model_id: str) -> int:
-        """Offload a reclaimed slot's GPU parameters and buffers to host memory."""
+        """Offload a reclaimed slot's exclusive GPU weights/buffers to host RAM."""
         if model_id in self._offloaded_weights:
             raise ValueError(f"Coop slot {model_id!r} weights are already offloaded")
         slot = self.slots[model_id]
@@ -620,14 +653,35 @@ class CoopMultiModelWorker:
         if slot.last_step_end_event is not None:
             slot.last_step_end_event.synchronize()
         stream.synchronize()
+
+        # Never offload storages shared with peer slots (e.g. cached RoPE buffers).
+        peer_ptrs: set[int] = set()
+        for other_id, other_slot in self.slots.items():
+            if other_id == model_id:
+                continue
+            other_model = other_slot.model_runner.model
+            for t in (*other_model.parameters(), *other_model.buffers()):
+                if t.device.type == self.device.type and t.numel() > 0:
+                    peer_ptrs.add(t.untyped_storage().data_ptr())
+
         with use_slot_context(slot.spec, slot.lane_id), stream:
+            released_graph = False
             if runner.cudagraph_manager is not None and slot.graph_captured:
                 runner.cudagraph_manager.release_graphs()
+                released_graph = True
+            encoder_runner = getattr(runner.model_state, "encoder_runner", None)
+            if encoder_runner is not None and encoder_runner.has_cudagraph():
+                encoder_mgr = getattr(encoder_runner, "cudagraph_manager", None)
+                if encoder_mgr is not None and hasattr(encoder_mgr, "release_graphs"):
+                    encoder_mgr.release_graphs()
+                    released_graph = True
+            if released_graph:
                 current_workspace_manager().unlock_lane(slot.lane_id)
                 slot.graph_captured = False
                 slot.captured_decode_max_reqs = 0
                 slot.graph_capture_bytes = 0
                 slot.graph_capture_seconds = 0.0
+                slot.memory.needs_graph_recapture = True
 
             backups: list[tuple[torch.Tensor, torch.Tensor]] = []
             seen_ptrs: set[int] = set()
@@ -639,6 +693,8 @@ class CoopMultiModelWorker:
                 if tensor.device.type != self.device.type or tensor.numel() == 0:
                     continue
                 ptr = tensor.untyped_storage().data_ptr()
+                if ptr in peer_ptrs:
+                    continue
                 if ptr not in seen_ptrs:
                     seen_ptrs.add(ptr)
                     freed_bytes += tensor.untyped_storage().nbytes()
@@ -651,7 +707,7 @@ class CoopMultiModelWorker:
         return freed_bytes
 
     def wake_slot_weights(self, model_id: str, limit: int) -> int:
-        """Restore a slot's offloaded weights back onto the GPU."""
+        """Restore a slot's offloaded weights back onto the GPU atomically."""
         backups = self._offloaded_weights.get(model_id)
         if backups is None:
             raise ValueError(f"Coop slot {model_id!r} weights are not offloaded")
@@ -664,6 +720,7 @@ class CoopMultiModelWorker:
                 for tensor, cpu_copy in backups:
                     tensor.data = cpu_copy.to(self.device, non_blocking=False)
                     restored.append(tensor)
+                self._check_memory_limit(f"wake weights {model_id!r}", limit)
             except BaseException:
                 for tensor in restored:
                     tensor.data = torch.empty(0, dtype=tensor.dtype, device=self.device)
@@ -671,7 +728,6 @@ class CoopMultiModelWorker:
                 raise
             self._offloaded_weights.pop(model_id)
             slot.memory.offloaded_weight_bytes = 0
-            self._check_memory_limit(f"wake weights {model_id!r}", limit)
         return restored_bytes
 
     def recapture_slot_graphs(self, model_id: str, limit: int) -> None:
@@ -681,8 +737,9 @@ class CoopMultiModelWorker:
         if (
             compilation.cudagraph_mode != CUDAGraphMode.NONE
             or compilation.cudagraph_mm_encoder
-        ) and not slot.graph_captured:
+        ) and (slot.memory.needs_graph_recapture or not slot.graph_captured):
             self._capture_slot_graphs(slot, limit)
+            slot.memory.needs_graph_recapture = False
 
     def rebuild_slot_cache(self, model_id: str, budget: int, limit: int) -> None:
         slot = self.slots[model_id]

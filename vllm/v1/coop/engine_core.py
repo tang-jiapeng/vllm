@@ -231,6 +231,7 @@ class CoopEngineCore:
         self._overlapped_steps = 0
         self._serialized_steps = 0
         self._out_of_order_completions = 0
+        self._prefix_hash_initialized = False
         self._ewma_decode_ms: dict[str, float] = {
             mid: _DEFAULT_DECODE_EWMA_MS for mid in self._slot_order
         }
@@ -286,7 +287,9 @@ class CoopEngineCore:
             block_hasher = None
             if cfg.cache_config.enable_prefix_caching:
                 hash_fn = get_hash_fn_by_name(cfg.cache_config.prefix_caching_hash_algo)
-                init_none_hash(hash_fn)
+                if not self._prefix_hash_initialized:
+                    init_none_hash(hash_fn)
+                    self._prefix_hash_initialized = True
                 block_hasher = get_request_block_hasher(
                     hash_block_size, hash_fn, cfg.num_hash_lookahead_tokens
                 )
@@ -482,6 +485,16 @@ class CoopEngineCore:
             serialized_steps=self._serialized_steps,
             out_of_order_completions=self._out_of_order_completions,
         )
+
+    def maintain_idle(self) -> None:
+        """Advance elastic idle maintenance even when no requests are active."""
+        self.check_running()
+        if self._memory_controller is not None:
+            self._memory_controller.maintain(
+                self.slots,
+                monotonic(),
+                in_flight_models=self._in_flight_models,
+            )
 
     def step(self) -> CoopStepResult:
         """Advance runnable slots and finalize the first ready step."""

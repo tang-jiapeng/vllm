@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -20,6 +20,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from vllm import envs
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
@@ -228,12 +229,24 @@ def _prom_escape(value: str) -> str:
 
 
 def build_coop_app(
-    engine: AsyncCoopEngine, *, manage_lifecycle: bool = False
+    engine: AsyncCoopEngine,
+    *,
+    manage_lifecycle: bool = False,
+    api_keys: Sequence[str] | None = None,
 ) -> FastAPI:
     """Create a FastAPI app serving all `N` co-resident models in `engine`."""
     req_counts: dict[str, int] = {mid: 0 for mid in engine.model_ids}
     prompt_tok_counts: dict[str, int] = {mid: 0 for mid in engine.model_ids}
     completion_tok_counts: dict[str, int] = {mid: 0 for mid in engine.model_ids}
+
+    def _record_usage(
+        model_id: str, prompt_tokens: int, completion_tokens: int
+    ) -> None:
+        req_counts[model_id] = req_counts.get(model_id, 0) + 1
+        prompt_tok_counts[model_id] = prompt_tok_counts.get(model_id, 0) + prompt_tokens
+        completion_tok_counts[model_id] = (
+            completion_tok_counts.get(model_id, 0) + completion_tokens
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -246,6 +259,16 @@ def build_coop_app(
                 await engine.aclose()
 
     app = FastAPI(title="vLLM Multi-Model Coop Server", lifespan=lifespan)
+    # Enforce native Bearer authentication when --api-key or VLLM_API_KEY is set.
+    tokens = [
+        k for k in (api_keys if api_keys is not None else [envs.VLLM_API_KEY]) if k
+    ]
+    if tokens:
+        from vllm.entrypoints.serve.middleware.authenticate import (
+            AuthenticationMiddleware,
+        )
+
+        app.add_middleware(AuthenticationMiddleware, tokens=tokens)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -384,11 +407,19 @@ def build_coop_app(
         if req.stream:
 
             async def event_stream() -> AsyncIterator[str]:
+                prompt_tokens = 0
+                completion_tokens = 0
+                completed = False
                 try:
                     async for out in engine.generate(
                         req.model, req.prompt, params, request_id=req_id
                     ):
+                        if not prompt_tokens and out.prompt_token_ids is not None:
+                            prompt_tokens = len(out.prompt_token_ids)
                         choice = out.outputs[0]
+                        completion_tokens += len(choice.token_ids)
+                        if out.finished:
+                            completed = True
                         payload = {
                             "id": req_id,
                             "object": "text_completion",
@@ -403,6 +434,8 @@ def build_coop_app(
                             ],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
+                    if completed:
+                        _record_usage(req.model, prompt_tokens, completion_tokens)
                 except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
                     err_body = {
                         "error": {
@@ -434,13 +467,7 @@ def build_coop_app(
         choice = final.outputs[0]
         prompt_tokens = len(final.prompt_token_ids or ())
         completion_tokens = len(choice.token_ids)
-        req_counts[req.model] = req_counts.get(req.model, 0) + 1
-        prompt_tok_counts[req.model] = (
-            prompt_tok_counts.get(req.model, 0) + prompt_tokens
-        )
-        completion_tok_counts[req.model] = (
-            completion_tok_counts.get(req.model, 0) + completion_tokens
-        )
+        _record_usage(req.model, prompt_tokens, completion_tokens)
         return {
             "id": req_id,
             "object": "text_completion",
@@ -480,11 +507,19 @@ def build_coop_app(
 
             async def event_stream() -> AsyncIterator[str]:
                 first = True
+                prompt_tokens = 0
+                completion_tokens = 0
+                completed = False
                 try:
                     async for out in engine.generate(
                         req.model, prompt, params, request_id=req_id
                     ):
+                        if not prompt_tokens and out.prompt_token_ids is not None:
+                            prompt_tokens = len(out.prompt_token_ids)
                         choice = out.outputs[0]
+                        completion_tokens += len(choice.token_ids)
+                        if out.finished:
+                            completed = True
                         delta: dict[str, Any] = {"content": choice.text}
                         if first:
                             delta["role"] = "assistant"
@@ -503,6 +538,8 @@ def build_coop_app(
                             ],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
+                    if completed:
+                        _record_usage(req.model, prompt_tokens, completion_tokens)
                 except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
                     err_body = {
                         "error": {
@@ -534,13 +571,7 @@ def build_coop_app(
         choice = final.outputs[0]
         prompt_tokens = len(final.prompt_token_ids or ())
         completion_tokens = len(choice.token_ids)
-        req_counts[req.model] = req_counts.get(req.model, 0) + 1
-        prompt_tok_counts[req.model] = (
-            prompt_tok_counts.get(req.model, 0) + prompt_tokens
-        )
-        completion_tok_counts[req.model] = (
-            completion_tok_counts.get(req.model, 0) + completion_tokens
-        )
+        _record_usage(req.model, prompt_tokens, completion_tokens)
         return {
             "id": req_id,
             "object": "chat.completion",
@@ -564,15 +595,35 @@ def build_coop_app(
 
 
 def serve_coop_config(
-    config_path: str | Path, *, host: str = "127.0.0.1", port: int = 8000
+    config_path: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    api_keys: Sequence[str] | None = None,
+    ssl_keyfile: str | None = None,
+    ssl_certfile: str | None = None,
+    ssl_ca_certs: str | None = None,
+    ssl_cert_reqs: int = 0,
+    ssl_ciphers: str | None = None,
 ) -> None:
     """Load a Coop config file and launch its OpenAI-compatible HTTP server."""
     import uvicorn
 
     config = load_coop_config(config_path)
     engine = AsyncCoopEngine(config)
-    app = build_coop_app(engine, manage_lifecycle=True)
-    uvicorn.run(app, host=host, port=port)
+    app = build_coop_app(engine, manage_lifecycle=True, api_keys=api_keys)
+    uvicorn_kwargs: dict[str, Any] = {}
+    if ssl_keyfile is not None:
+        uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
+    if ssl_certfile is not None:
+        uvicorn_kwargs["ssl_certfile"] = ssl_certfile
+    if ssl_ca_certs is not None:
+        uvicorn_kwargs["ssl_ca_certs"] = ssl_ca_certs
+    if ssl_cert_reqs:
+        uvicorn_kwargs["ssl_cert_reqs"] = ssl_cert_reqs
+    if ssl_ciphers is not None:
+        uvicorn_kwargs["ssl_ciphers"] = ssl_ciphers
+    uvicorn.run(app, host=host, port=port, **uvicorn_kwargs)
 
 
 def main() -> None:
