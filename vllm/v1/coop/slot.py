@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -10,6 +11,44 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+CacheBackend = Literal["static", "vmm", "rebuild"]
+
+
+class SlotState(Enum):
+    """Memory residency lifecycle for a model slot's KV cache."""
+
+    SERVING = auto()
+    DRAINING = auto()
+    IDLE_RECLAIMED = auto()
+    REHYDRATING = auto()
+
+
+_VALID_TRANSITIONS: dict[SlotState, frozenset[SlotState]] = {
+    SlotState.SERVING: frozenset({SlotState.DRAINING}),
+    SlotState.DRAINING: frozenset({SlotState.IDLE_RECLAIMED, SlotState.SERVING}),
+    SlotState.IDLE_RECLAIMED: frozenset({SlotState.REHYDRATING}),
+    SlotState.REHYDRATING: frozenset({SlotState.SERVING, SlotState.IDLE_RECLAIMED}),
+}
+
+
+@dataclass
+class SlotMemory:
+    """Physical and reserved KV memory state owned by a worker slot."""
+
+    state: SlotState = SlotState.SERVING
+    backend: CacheBackend = "static"
+    physical_cache_bytes: int = 0
+    reserved_cache_bytes: int = 0
+    min_committed_blocks: int = 0
+    idle_since_monotonic: float | None = None
+
+    def transition(self, target: SlotState) -> None:
+        if target not in _VALID_TRANSITIONS[self.state]:
+            raise ValueError(
+                f"Invalid Coop slot state transition {self.state.name} -> {target.name}"
+            )
+        self.state = target
 
 
 @dataclass
@@ -25,6 +64,7 @@ class WorkerModelSlot:
     graph_capture_seconds: float = 0.0
     graph_capture_bytes: int = 0
     captured_decode_max_reqs: int = 0
+    memory: SlotMemory = field(default_factory=SlotMemory)
 
 
 @dataclass

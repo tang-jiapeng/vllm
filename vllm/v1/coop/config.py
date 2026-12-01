@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from math import fsum
+from typing import Literal
 
 from pydantic import Field
 
@@ -40,12 +41,24 @@ class CoopConfig:
     """Headroom reserved outside the static cache budget, in bytes."""
     async_pipeline: bool = Field(default=False)
     """Overlap peer slot scheduling and output processing with GPU execution."""
+    elastic_mode: Literal["static", "idle_reclaim", "shared_vmm"] = Field(
+        default="static"
+    )
+    """KV cache sharing policy across slots (`static`, `idle_reclaim`, `shared_vmm`)."""
+    elastic_backend: Literal["auto", "vmm", "rebuild"] = Field(default="auto")
+    """Backing mechanism for elastic KV caches (`auto` probes VMM first)."""
+    reclaim_idle_after_ms: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    """Minimum idle time in milliseconds before reclaiming an idle slot."""
+    active_shrink_headroom_blocks: int = Field(default=2, ge=0)
+    """Free tail blocks kept above live blocks during active VMM shrinking."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:
             raise ValueError(
                 "safety_margin_bytes must be below device_soft_limit_bytes"
             )
+        if self.elastic_mode == "shared_vmm" and self.elastic_backend == "rebuild":
+            raise ValueError("shared_vmm requires elastic_backend='auto' or 'vmm'")
 
         fractions = [
             slot.static_cache_fraction
