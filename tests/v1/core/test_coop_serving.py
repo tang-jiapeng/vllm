@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import asyncio
+
+import pytest
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import LlamaConfig, TokenizersBackend
+
+from vllm import SamplingParams
+from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
+from vllm.sampling_params import RequestOutputKind
+from vllm.v1.coop import AsyncCoopEngine, CoopConfig, SlotSpec
+
+pytestmark = [
+    pytest.mark.skip_global_cleanup,
+    pytest.mark.skipif(
+        not current_platform.is_cuda_alike(), reason="Coop requires CUDA or ROCm"
+    ),
+]
+
+
+@pytest.fixture
+def tiny_serving_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+    ).save_pretrained(tmp_path)
+    vocab = {"[PAD]": 0, "[UNK]": 1, "hello": 2, "world": 3, "answer": 4}
+    vocab.update({f"token{i}": i for i in range(5, 64)})
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer.decoder = decoders.WordPiece()
+    TokenizersBackend(
+        tokenizer_object=tokenizer, unk_token="[UNK]", pad_token="[PAD]"
+    ).save_pretrained(tmp_path)
+    return tmp_path
+
+
+def _make_serving_config(model_path):
+    compilation = CompilationConfig(
+        mode=CompilationMode.NONE,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_cudagraph_capture_request_sizes=[1, 2],
+    )
+    slots = tuple(
+        SlotSpec(
+            mid,
+            EngineArgs(
+                model=str(model_path),
+                load_format="dummy",
+                dtype="float16",
+                max_model_len=64,
+                max_num_seqs=2,
+                max_num_batched_tokens=64,
+                enable_chunked_prefill=True,
+                enable_prefix_caching=False,
+                enable_extensible_kv_cache=False,
+                enforce_eager=False,
+                async_scheduling=False,
+                compilation_config=compilation,
+                seed=0,
+            ).create_engine_config(),
+            max_queued_reqs=4,
+            static_cache_fraction=0.05,
+        )
+        for mid in ("model-a", "model-b")
+    )
+    return CoopConfig(
+        slots=slots,
+        device_soft_limit_bytes=2 << 30,
+        safety_margin_bytes=128 << 20,
+        async_pipeline=True,
+        spatial_mode="auto",
+    )
+
+
+def test_async_coop_engine_streams_concurrent_models_and_cancels(tiny_serving_model):
+    async def run() -> None:
+        config = _make_serving_config(tiny_serving_model)
+        params = SamplingParams(
+            temperature=0.0,
+            max_tokens=5,
+            ignore_eos=True,
+            output_kind=RequestOutputKind.DELTA,
+        )
+        async with AsyncCoopEngine(config) as engine:
+            assert engine.model_ids == ("model-a", "model-b")
+
+            async def collect(model_id: str, prompt: list[int]) -> list[int]:
+                tokens: list[int] = []
+                async for chunk in engine.generate(model_id, prompt, params):
+                    tokens.extend(chunk.outputs[0].token_ids)
+                return tokens
+
+            toks_a, toks_b = await asyncio.gather(
+                collect("model-a", [2, 3, 4]),
+                collect("model-b", [4, 3, 2]),
+            )
+            assert len(toks_a) == 5 and len(toks_b) == 5
+
+            # Disconnect mid-stream cancels cleanly without blocking subsequent work.
+            stream = engine.generate("model-a", [2, 3], params)
+            first = await anext(stream)
+            assert len(first.outputs[0].token_ids) >= 1
+            await stream.aclose()
+
+            follow_up = await collect("model-a", [2, 3, 4])
+            assert follow_up == toks_a
+            ledger = await engine.memory_ledger()
+            assert set(ledger.slot_bytes) == {"model-a", "model-b"}
+            spatial = await engine.spatial_stats()
+            assert spatial.configured_mode == "auto"
+
+    asyncio.run(run())
