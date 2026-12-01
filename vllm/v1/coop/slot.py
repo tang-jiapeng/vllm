@@ -21,6 +21,10 @@ class WorkerModelSlot:
     model_runner: "GPUModelRunner"
     kv_cache_config: "KVCacheConfig | None" = None
     scheduler_kv_cache_config: "KVCacheConfig | None" = None
+    graph_captured: bool = False
+    graph_capture_seconds: float = 0.0
+    graph_capture_bytes: int = 0
+    captured_decode_max_reqs: int = 0
 
 
 @dataclass

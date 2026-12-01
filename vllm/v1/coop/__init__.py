@@ -5,5 +5,13 @@
 from vllm.v1.coop.config import CoopConfig, SlotSpec
 from vllm.v1.coop.entrypoint import CoopOfflineRunner, CoopOutput
 from vllm.v1.coop.slot import RequestHandle
+from vllm.v1.coop.telemetry import StepTelemetry
 
-__all__ = ["CoopConfig", "CoopOfflineRunner", "CoopOutput", "RequestHandle", "SlotSpec"]
+__all__ = [
+    "CoopConfig",
+    "CoopOfflineRunner",
+    "CoopOutput",
+    "RequestHandle",
+    "SlotSpec",
+    "StepTelemetry",
+]
