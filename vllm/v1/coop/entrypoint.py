@@ -18,6 +18,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.engine_core import CoopEngineCore, CoopStepResult
 from vllm.v1.coop.slot import RequestHandle
+from vllm.v1.coop.telemetry import StepTelemetry
 from vllm.v1.engine import FinishReason
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
@@ -153,6 +154,10 @@ class CoopOfflineRunner:
     def cancel(self, handle: RequestHandle) -> bool:
         """Queue cancellation of a live request, from any thread."""
         return self._engine.cancel(handle)
+
+    def drain_telemetry(self, *, wait: bool = False) -> list[StepTelemetry]:
+        """Return completed GPU step timings in submission order."""
+        return self._engine.drain_telemetry(wait=wait)
 
     def step(self) -> list[CoopOutput]:
         """Advance at most one slot and return newly available outputs."""

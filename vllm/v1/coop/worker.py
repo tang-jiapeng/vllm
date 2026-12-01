@@ -376,6 +376,8 @@ class CoopMultiModelWorker:
         """Release the runners and shared runtime after all slot work stops."""
         if get_ident() != self._owner_thread:
             raise RuntimeError("Coop worker must be closed by its owner thread")
+        if hasattr(self, "device") and self.slots:
+            torch.accelerator.synchronize(self.device)
         self._cleanup.close()
 
 

@@ -143,3 +143,98 @@ def test_coop_all_graph_slots_match_eager_outputs(tiny_graph_model):
         }
 
     assert run(graph=True) == run(graph=False)
+
+
+def test_coop_async_pipeline_matches_sync_across_three_graph_slots(
+    tiny_graph_model,
+):
+    params = SamplingParams(temperature=0, max_tokens=5, ignore_eos=True)
+    prompts = {
+        "a": [2, 3, 4],
+        "b": [4, 3, 2, 5],
+        "c": [5, 2, 3, 4, 2],
+    }
+
+    def run(*, async_pipeline: bool):
+        config = CoopConfig(
+            slots=tuple(
+                SlotSpec(
+                    model_id,
+                    _make_slot_config(tiny_graph_model, graph=True),
+                    max_queued_reqs=2,
+                    static_cache_fraction=0.05,
+                )
+                for model_id in ("a", "b", "c")
+            ),
+            device_soft_limit_bytes=2 << 30,
+            safety_margin_bytes=128 << 20,
+            async_pipeline=async_pipeline,
+        )
+        with CoopOfflineRunner(config) as runner:
+            for model_id, prompt in prompts.items():
+                runner.add_request(model_id, "r1", prompt, params)
+            outputs = runner.run_until_complete()
+            telemetry = runner.drain_telemetry(wait=True)
+        tokens = {
+            item.model_id: list(item.output.outputs[0].token_ids) for item in outputs
+        }
+        return tokens, telemetry
+
+    sync_tokens, sync_steps = run(async_pipeline=False)
+    pipe_tokens, pipe_steps = run(async_pipeline=True)
+
+    assert pipe_tokens == sync_tokens
+    assert not any(step.pipelined for step in sync_steps)
+    assert any(step.pipelined for step in pipe_steps)
+
+    decode_steps = [
+        step
+        for step in pipe_steps
+        if step.num_decode_reqs > 0 and step.num_prefill_tokens == 0
+    ]
+    assert len(decode_steps) >= 3
+    assert all(step.exec_mode == "full" for step in decode_steps)
+    assert all(step.gpu_ms is not None and step.gpu_ms > 0 for step in decode_steps)
+
+
+def test_coop_async_pipeline_cancels_in_flight_peer_and_closes_cleanly(
+    tiny_graph_model,
+):
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    config = CoopConfig(
+        slots=tuple(
+            SlotSpec(
+                model_id,
+                _make_slot_config(tiny_graph_model, graph=True),
+                max_queued_reqs=1,
+                static_cache_fraction=0.05,
+            )
+            for model_id in ("a", "b")
+        ),
+        device_soft_limit_bytes=2 << 30,
+        safety_margin_bytes=128 << 20,
+        async_pipeline=True,
+    )
+    with CoopOfflineRunner(config) as runner:
+        handle_a = runner.add_request("a", "req", [2, 3, 4], params)
+        handle_b = runner.add_request("b", "req", [4, 3, 2], params)
+        # First step finalizes "a" while "b" is already launched in-flight.
+        first = runner.step()
+        assert len(first) == 1 and first[0].handle == handle_a
+        assert "b" in runner._engine._in_flight_models
+
+        assert runner.cancel(handle_b) is True
+        drained = runner.run_until_complete()
+        by_handle = {item.handle: item for item in drained}
+        assert by_handle[handle_b].cancelled is True
+        assert list(by_handle[handle_b].output.outputs[0].token_ids) == []
+        assert by_handle[handle_a].cancelled is False
+
+        # Slot "b" can immediately reuse the same external request ID.
+        reused = runner.add_request("b", "req", [2, 3], params)
+        # Also verify early close while another peer step is left in-flight.
+        runner.add_request("a", "early", [2, 3], params)
+        runner.step()
+        assert reused.external_request_id == "req"
+
+    assert not is_workspace_manager_initialized()

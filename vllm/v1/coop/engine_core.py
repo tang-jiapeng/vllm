@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from threading import Lock, get_ident
+from time import monotonic
 from traceback import clear_frames
 
 from msgspec.structs import replace
@@ -15,10 +16,13 @@ from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.slot import EngineModelSlot, RequestHandle, RequestRegistry
+from vllm.v1.coop.telemetry import StepTelemetry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.sample.logit_bias import (
@@ -74,8 +78,34 @@ class CoopStepResult:
     outputs: list[CoopRequestOutput]
 
 
+@dataclass(frozen=True)
+class _PendingSlotStep:
+    model_id: str
+    slot: EngineModelSlot
+    scheduled: SchedulerOutput
+    raw_output: ModelRunnerOutput | AsyncModelRunnerOutput
+    cleaned_count: int
+
+
+def _count_decode_and_prefill(
+    scheduler: Scheduler, scheduled: SchedulerOutput
+) -> tuple[int, int]:
+    num_decode_reqs = 0
+    num_prefill_tokens = 0
+    for req_id, tokens in scheduled.num_scheduled_tokens.items():
+        req = scheduler.requests.get(req_id)
+        if (
+            req is not None
+            and req.num_computed_tokens - tokens >= req.num_prompt_tokens
+        ):
+            num_decode_reqs += 1
+        else:
+            num_prefill_tokens += tokens
+    return num_decode_reqs, num_prefill_tokens
+
+
 class CoopEngineCore:
-    """Run native scheduler steps serially across eager model slots."""
+    """Run native scheduler steps across single-GPU model slots."""
 
     def __init__(self, config: CoopConfig) -> None:
         self._owner_thread = get_ident()
@@ -88,6 +118,11 @@ class CoopEngineCore:
         self.slots: dict[str, EngineModelSlot] = {}
         self._slot_order = tuple(slot.model_id for slot in config.slots)
         self._next_slot_index = 0
+        self._async_pipeline = config.async_pipeline and len(self._slot_order) > 1
+        self._pipeline_depth = 2 if self._async_pipeline else 1
+        self._in_flight: deque[_PendingSlotStep] = deque()
+        self._in_flight_models: set[str] = set()
+        self._next_step_id = 0
         try:
             self._worker = CoopMultiModelWorker(config)
             self._cleanup.callback(self._worker.close)
@@ -186,6 +221,10 @@ class CoopEngineCore:
     def abort_requests(self, model_id: str, internal_ids: list[str]) -> None:
         """Clean up requests whose outputs have already been finalized."""
         self.check_running()
+        if model_id in self._in_flight_models:
+            raise RuntimeError(
+                f"Cannot abort finalized requests while slot {model_id!r} is in flight"
+            )
         for request in self.slots[model_id].scheduler.finish_requests(
             internal_ids, RequestStatus.FINISHED_ABORTED
         ):
@@ -200,34 +239,93 @@ class CoopEngineCore:
             self._pending_cancellations.add(internal_id)
             return True
 
+    def drain_telemetry(self, *, wait: bool = False) -> list[StepTelemetry]:
+        """Return completed GPU step timings in submission order."""
+        self.check_running()
+        return self._worker.step_timer.harvest_ready(wait=wait)
+
     def step(self) -> CoopStepResult:
         """Advance one runnable slot and return native request outputs."""
         self.check_running()
         try:
-            outputs = self._apply_cancellations()
-            for _ in self._slot_order:
-                index = self._next_slot_index
-                model_id = self._slot_order[index]
-                self._next_slot_index = (index + 1) % len(self._slot_order)
-                slot = self.slots[model_id]
-                if slot.scheduler.has_requests():
-                    return self._step_slot(slot, outputs)
-            return CoopStepResult(None, 0, 0, outputs)
+            outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
+            self._fill_pipeline()
+            if not self._in_flight:
+                return CoopStepResult(None, 0, 0, outputs)
+            return self._finalize_oldest(outputs)
         except BaseException as error:
             self._fail(error)
             raise
 
-    def _step_slot(
-        self, slot: EngineModelSlot, outputs: list[CoopRequestOutput]
-    ) -> CoopStepResult:
+    def _pick_next_slot(self) -> EngineModelSlot | None:
+        for _ in self._slot_order:
+            index = self._next_slot_index
+            model_id = self._slot_order[index]
+            self._next_slot_index = (index + 1) % len(self._slot_order)
+            if model_id in self._in_flight_models:
+                continue
+            slot = self.slots[model_id]
+            if slot.scheduler.has_requests():
+                return slot
+        return None
+
+    def _fill_pipeline(self) -> None:
+        while len(self._in_flight) < self._pipeline_depth:
+            slot = self._pick_next_slot()
+            if slot is None:
+                return
+            self._launch_slot(slot)
+
+    def _launch_slot(self, slot: EngineModelSlot) -> None:
         model_id = slot.spec.model_id
         worker_slot = self._worker.slots[model_id]
         scheduler = slot.scheduler
+        pipelined = bool(self._in_flight)
         with use_slot_context(slot.spec, worker_slot.lane_id):
+            schedule_start = monotonic()
             scheduled = scheduler.schedule()
-            model_output = self._worker.run_slot_step(model_id, scheduled)
-            outputs.extend(self._apply_cancellations())
-            updated = scheduler.update_from_output(scheduled, model_output)
+            schedule_ms = (monotonic() - schedule_start) * 1_000
+            num_decode_reqs, num_prefill_tokens = _count_decode_and_prefill(
+                scheduler, scheduled
+            )
+            cleaned = scheduled.finished_req_ids
+            if scheduled.preempted_req_ids:
+                cleaned = cleaned | scheduled.preempted_req_ids
+            telemetry = StepTelemetry(
+                step_id=self._next_step_id,
+                model_id=model_id,
+                slot_generation=slot.generation,
+                num_scheduled_tokens=scheduled.total_num_scheduled_tokens,
+                num_decode_reqs=num_decode_reqs,
+                num_prefill_tokens=num_prefill_tokens,
+                num_cleaned_requests=len(cleaned),
+                cpu_schedule_ms=schedule_ms,
+                pipelined=pipelined,
+            )
+            self._next_step_id += 1
+            raw_output = self._worker.launch_slot_step(
+                model_id, scheduled, telemetry=telemetry
+            )
+        self._in_flight.append(
+            _PendingSlotStep(model_id, slot, scheduled, raw_output, len(cleaned))
+        )
+        self._in_flight_models.add(model_id)
+
+    def _finalize_oldest(self, outputs: list[CoopRequestOutput]) -> CoopStepResult:
+        pending = self._in_flight.popleft()
+        self._in_flight_models.remove(pending.model_id)
+        worker_slot = self._worker.slots[pending.model_id]
+        scheduler = pending.slot.scheduler
+        raw_output = pending.raw_output
+        with use_slot_context(pending.slot.spec, worker_slot.lane_id):
+            if isinstance(raw_output, AsyncModelRunnerOutput):
+                model_output = raw_output.get_output()
+            else:
+                model_output = raw_output
+            outputs.extend(
+                self._apply_cancellations(exclude_models=self._in_flight_models)
+            )
+            updated = scheduler.update_from_output(pending.scheduled, model_output)
             for batch in updated.values():
                 for output in batch.outputs:
                     handle = self._requests.get(output.request_id)
@@ -235,13 +333,10 @@ class CoopEngineCore:
                     if output.finished:
                         self._retire(output.request_id)
                     outputs.append(CoopRequestOutput(handle, output))
-        cleaned = scheduled.finished_req_ids
-        if scheduled.preempted_req_ids:
-            cleaned = cleaned | scheduled.preempted_req_ids
         return CoopStepResult(
-            model_id,
-            scheduled.total_num_scheduled_tokens,
-            len(cleaned),
+            pending.model_id,
+            pending.scheduled.total_num_scheduled_tokens,
+            pending.cleaned_count,
             outputs,
         )
 
@@ -270,14 +365,21 @@ class CoopEngineCore:
                     raise error
             yield result
 
-    def _apply_cancellations(self) -> list[CoopRequestOutput]:
-        with self._cancel_lock:
-            pending, self._pending_cancellations = self._pending_cancellations, set()
+    def _apply_cancellations(
+        self, *, exclude_models: set[str] | None = None
+    ) -> list[CoopRequestOutput]:
+        excluded = exclude_models or set()
         by_model: dict[str, list[str]] = defaultdict(list)
-        for internal_id in pending:
-            handle = self._requests.get(internal_id)
-            assert handle is not None
-            by_model[handle.model_id].append(internal_id)
+        with self._cancel_lock:
+            deferred: set[str] = set()
+            for internal_id in self._pending_cancellations:
+                handle = self._requests.get(internal_id)
+                assert handle is not None
+                if handle.model_id in excluded:
+                    deferred.add(internal_id)
+                else:
+                    by_model[handle.model_id].append(internal_id)
+            self._pending_cancellations = deferred
         outputs = []
         for model_id, request_ids in by_model.items():
             finished = self.slots[model_id].scheduler.finish_requests(
@@ -323,6 +425,8 @@ class CoopEngineCore:
     def close(self) -> None:
         """Release all slots and discard their pending requests."""
         self.check_owner_thread()
+        self._in_flight.clear()
+        self._in_flight_models.clear()
         with self._cancel_lock:
             self._closed = True
             self._pending_cancellations.clear()
