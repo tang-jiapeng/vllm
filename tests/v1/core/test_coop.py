@@ -208,6 +208,14 @@ def test_coop_accepts_per_slot_decode_graph_and_async_pipeline(make_config):
     with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
         CoopConfig((SlotSpec("a", bad_cfg),), 8 << 30)
 
+    with pytest.raises(ValueError, match="shared_vmm"):
+        CoopConfig(
+            (SlotSpec("a", eager_cfg),),
+            device_soft_limit_bytes=8 << 30,
+            elastic_mode="shared_vmm",
+            elastic_backend="rebuild",
+        )
+
 
 @pytest.mark.parametrize(
     ("second_fraction", "error"), [(None, "remains"), (0.5, "sum")]

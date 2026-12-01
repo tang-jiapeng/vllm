@@ -698,6 +698,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         is_profiling: bool = False,
         kv_cache_allocation_context: AbstractContextManager | None = None,
         extensible: bool = False,
+        shrinkable: bool = False,
     ) -> None:
         """Initialize the KV cache and everything that depends on its layout.
 
@@ -715,6 +716,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.device,
                 self.cache_config.get_resolved_kv_cache_layout(),
                 export_handle_types=kv_cache_export_handle_types(self.vllm_config),
+                shrinkable=shrinkable,
             )
 
         block_table_max_model_len = self.max_model_len

@@ -17,6 +17,7 @@ from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.sampling_params import SamplingParams
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.engine_core import CoopEngineCore, CoopStepResult
+from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
 from vllm.v1.coop.slot import RequestHandle
 from vllm.v1.coop.telemetry import StepTelemetry
 from vllm.v1.engine import FinishReason
@@ -162,6 +163,14 @@ class CoopOfflineRunner:
     def has_unfinished_requests(self) -> bool:
         """Return whether any slot has queued, running, or in-flight work."""
         return self._engine.has_unfinished_requests()
+
+    def memory_ledger(self) -> MemoryLedgerSnapshot:
+        """Return the current KV cache budget and per-slot physical charges."""
+        return self._engine.memory_ledger()
+
+    def elastic_stats(self) -> ElasticStats:
+        """Return completed elastic cache maintenance statistics."""
+        return self._engine.elastic_stats()
 
     def step(self) -> list[CoopOutput]:
         """Advance at most one slot and return newly available outputs."""
