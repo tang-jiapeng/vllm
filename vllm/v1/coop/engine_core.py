@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -104,8 +104,6 @@ class _PendingSlotStep:
     raw_output: ModelRunnerOutput | AsyncModelRunnerOutput
     cleaned_count: int
     launch_order: int = 0
-    submitted_monotonic: float = 0.0
-    expected_ms: float = _DEFAULT_DECODE_EWMA_MS
     is_prefill: bool = False
     uses_graph: bool = False
 
@@ -115,6 +113,36 @@ class _PendingSlotStep:
             event = getattr(raw, "copy_event", None)
             return bool(event.query()) if event is not None else False
         return True
+
+
+def _min_atomic_schedule_tokens(scheduler: Scheduler) -> int:
+    """Return minimum token budget so unchunked MM items can schedule in one pass."""
+    decoding_reqs = sum(
+        1
+        for req in scheduler.running
+        if req.num_computed_tokens >= req.num_prompt_tokens
+    )
+    if not scheduler.scheduler_config.disable_chunked_mm_input:
+        return max(1, decoding_reqs)
+    prefill_reqs = [
+        req
+        for req in scheduler.running
+        if req.num_computed_tokens < req.num_prompt_tokens
+    ]
+    if scheduler.waiting:
+        prefill_reqs.append(scheduler.waiting.peek_request())
+    min_prefill = 1
+    for req in prefill_reqs:
+        if not req.mm_features:
+            continue
+        computed = req.num_computed_tokens
+        for feat in req.mm_features:
+            end = feat.mm_position.offset + feat.mm_position.length
+            if end <= computed:
+                continue
+            min_prefill = max(min_prefill, end - computed)
+            break
+    return min_prefill + decoding_reqs
 
 
 def _slot_next_is_prefill(slot: EngineModelSlot) -> bool:
@@ -133,11 +161,7 @@ def _step_may_replay_graph(
     scheduled: SchedulerOutput,
 ) -> bool:
     """Mirror native decode_graph_eligible conservatively for shared-pool safety."""
-    if (
-        not worker_slot.graph_captured
-        or not scheduled.total_num_scheduled_tokens
-        or scheduled.scheduled_encoder_inputs
-    ):
+    if not worker_slot.graph_captured or not scheduled.total_num_scheduled_tokens:
         return False
     if len(scheduled.num_scheduled_tokens) > worker_slot.captured_decode_max_reqs:
         return False
@@ -189,12 +213,11 @@ class CoopEngineCore:
         self._scheduling_policy = config.scheduling_policy
         self._graph_pool_mode = config.graph_pool_mode
         self._peer_aware_chunk_tokens = config.peer_aware_chunk_tokens
-        if not config.async_pipeline or len(self._slot_order) <= 1:
-            self._pipeline_depth = 1
-        elif config.spatial_mode != "off":
-            self._pipeline_depth = len(self._slot_order)
-        else:
-            self._pipeline_depth = 2
+        # Match startup memory ledger's top-2 transient activation peak budget:
+        # at most 2 independent GPU steps execute concurrently at once.
+        self._pipeline_depth = (
+            2 if config.async_pipeline and len(self._slot_order) > 1 else 1
+        )
         self._in_flight: dict[str, _PendingSlotStep] = {}
         self._in_flight_models: set[str] = set()
         self._next_step_id = 0
@@ -202,7 +225,6 @@ class CoopEngineCore:
         self._overlapped_steps = 0
         self._serialized_steps = 0
         self._out_of_order_completions = 0
-        self._completed_telemetry: deque[StepTelemetry] = deque(maxlen=1024)
         self._ewma_decode_ms: dict[str, float] = {
             mid: _DEFAULT_DECODE_EWMA_MS for mid in self._slot_order
         }
@@ -305,6 +327,10 @@ class CoopEngineCore:
             or request.abort_immediately
         ):
             raise ValueError("Coop requires a single generation request")
+        if request.mm_features and any(
+            feat.data is None for feat in request.mm_features
+        ):
+            raise ValueError("Coop requires complete multimodal feature data")
         if params.structured_outputs is not None:
             raise ValueError("Coop does not support structured outputs")
         if params.sampling_type == SamplingType.RANDOM:
@@ -384,10 +410,8 @@ class CoopEngineCore:
             self._pending_cancellations.add(internal_id)
             return True
 
-    def _update_step_ewmas(self, *, wait: bool = False) -> None:
-        ready = self._worker.step_timer.harvest_ready(wait=wait)
-        for item in ready:
-            self._completed_telemetry.append(item)
+    def _update_step_ewmas(self) -> None:
+        for item in self._worker.step_timer.poll_completed_gpu_ms():
             if item.gpu_ms is None or item.num_scheduled_tokens <= 0:
                 continue
             table = (
@@ -406,10 +430,8 @@ class CoopEngineCore:
     def drain_telemetry(self, *, wait: bool = False) -> list[StepTelemetry]:
         """Return completed GPU step timings in submission order."""
         self.check_running()
-        self._update_step_ewmas(wait=wait)
-        drained = list(self._completed_telemetry)
-        self._completed_telemetry.clear()
-        return drained
+        self._update_step_ewmas()
+        return self._worker.step_timer.harvest_ready(wait=wait)
 
     def has_unfinished_requests(self) -> bool:
         """Return whether any slot has queued, running, or in-flight work."""
@@ -457,6 +479,32 @@ class CoopEngineCore:
             if not self._in_flight:
                 return CoopStepResult(None, 0, 0, outputs)
             pending = self._pop_ready_or_wait()
+            return self._finalize_step(pending, outputs)
+        except BaseException as error:
+            self._fail(error)
+            raise
+
+    def poll_step(self) -> CoopStepResult:
+        """Advance runnable slots and finalize one ready step without blocking."""
+        self.check_running()
+        try:
+            self._update_step_ewmas()
+            outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
+            if self._memory_controller is not None:
+                self._memory_controller.maintain(
+                    self.slots,
+                    monotonic(),
+                    in_flight_models=self._in_flight_models,
+                )
+            self._fill_pipeline()
+            pending = self._find_ready()
+            if pending is None:
+                return CoopStepResult(None, 0, 0, outputs)
+            oldest_order = min(p.launch_order for p in self._in_flight.values())
+            if pending.launch_order > oldest_order:
+                self._out_of_order_completions += 1
+            del self._in_flight[pending.model_id]
+            self._in_flight_models.remove(pending.model_id)
             return self._finalize_step(pending, outputs)
         except BaseException as error:
             self._fail(error)
@@ -601,18 +649,17 @@ class CoopEngineCore:
             return scheduler.schedule()
 
         orig_budget = scheduler.max_num_scheduled_tokens
-        clamped = min(orig_budget, limit)
+        # Ensure atomic unchunked multimodal items can progress in a single
+        # schedule() call so finished/preempted cleanup events are never dropped.
+        min_atomic = _min_atomic_schedule_tokens(scheduler)
+        clamped = min(orig_budget, max(limit, min_atomic))
         if clamped >= orig_budget:
             return scheduler.schedule()
         try:
             scheduler.max_num_scheduled_tokens = clamped
-            scheduled = scheduler.schedule()
+            return scheduler.schedule()
         finally:
             scheduler.max_num_scheduled_tokens = orig_budget
-        if scheduled.total_num_scheduled_tokens == 0 and scheduler.has_requests():
-            # Fallback to full budget if an atomic multimodal item exceeds limit.
-            return scheduler.schedule()
-        return scheduled
 
     def _launch_slot(self, slot: EngineModelSlot) -> None:
         model_id = slot.spec.model_id
@@ -710,8 +757,6 @@ class CoopEngineCore:
             raw_output,
             len(cleaned),
             launch_order=launch_order,
-            submitted_monotonic=monotonic(),
-            expected_ms=expected_ms,
             is_prefill=is_prefill,
             uses_graph=uses_graph,
         )

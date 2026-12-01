@@ -113,3 +113,29 @@ def test_async_step_timer_bounds_pending_records(monkeypatch):
 
     ready = timer.harvest_ready()
     assert [r.step_id for r in ready] == [2, 3]
+
+
+def test_async_step_timer_polls_completed_gpu_ms_out_of_order(monkeypatch):
+    events = [
+        _FakeEvent(ready=True, elapsed=50.0),
+        _FakeEvent(ready=False, elapsed=50.0),
+        _FakeEvent(ready=True, elapsed=10.0),
+        _FakeEvent(ready=True, elapsed=10.0),
+    ]
+    it = iter(events)
+    monkeypatch.setattr(torch, "Event", lambda **kwargs: next(it))
+    timer = AsyncStepTimer(torch.device("cpu"))
+    with timer.measure(_make_step(0)):
+        pass
+    with timer.measure(_make_step(1)):
+        pass
+
+    # Slow head (step 0) is still pending, so poll_completed_gpu_ms returns step 1.
+    polled = timer.poll_completed_gpu_ms()
+    assert [(s.step_id, s.gpu_ms) for s in polled] == [(1, 10.0)]
+    assert timer.harvest_ready(wait=False) == []
+    assert timer.poll_completed_gpu_ms() == []
+
+    events[1].ready = True
+    harvested = timer.harvest_ready(wait=False)
+    assert [(s.step_id, s.gpu_ms) for s in harvested] == [(0, 50.0), (1, 10.0)]

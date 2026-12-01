@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import yaml
@@ -57,11 +57,32 @@ class _CompletionRequest(BaseModel):
     stream: bool = False
 
 
+class _TextContentPart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["text"]
+    text: str
+
+
+class _ImageUrlPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(min_length=1)
+    detail: Literal["auto", "low", "high"] | None = None
+
+
+class _ImageUrlContentPart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["image_url"]
+    image_url: _ImageUrlPayload
+
+
 class _ChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: str
-    content: str | list[dict[str, Any]]
+    content: str | list[_TextContentPart | _ImageUrlContentPart]
 
 
 class _ChatCompletionRequest(BaseModel):
@@ -341,7 +362,7 @@ def build_coop_app(
         try:
             params = _sampling_params(req)
             prompt = await engine.render_chat(
-                req.model, [m.model_dump() for m in req.messages]
+                req.model, [m.model_dump(exclude_none=True) for m in req.messages]
             )
         except CoopQueueFullError as error:
             return _openai_error(429, str(error), "rate_limit_error")

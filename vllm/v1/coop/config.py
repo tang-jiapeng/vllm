@@ -68,7 +68,7 @@ class CoopConfig:
     graph_pool_mode: Literal["shared", "per_slot"] = Field(default="shared")
     """CUDA/HIP Graph memory pool sharing (`shared` global or `per_slot` isolated)."""
     peer_aware_chunk_tokens: int | None = Field(default=None, gt=0)
-    """Optional prefill token cap applied when a peer slot is actively decoding."""
+    """Optional total scheduled token cap per step when a peer slot is decoding."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:

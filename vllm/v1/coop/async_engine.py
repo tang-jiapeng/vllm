@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Callable
+from concurrent.futures import Future as ConcurrentFuture
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from queue import Empty, Queue
@@ -63,16 +65,19 @@ class AsyncCoopEngine:
         *,
         max_pending_commands: int = 256,
         max_commands_per_tick: int = 32,
+        max_concurrent_renders: int = 32,
     ) -> None:
         self._config = config
         self._model_ids = tuple(slot.model_id for slot in config.slots)
         self._max_pending_commands = max_pending_commands
         self._max_commands_per_tick = max_commands_per_tick
+        self._max_concurrent_renders = max_concurrent_renders
         self._state_lock = Lock()
         self._render_cond = Condition(self._state_lock)
         self._accepting = False
         self._active_renders = 0
         self._renderers: dict[str, tuple[Any, Any]] = {}
+        self._fallback_render_executor: ThreadPoolExecutor | None = None
         self._commands: Queue[_AddRequestCmd | _QueryCmd] = Queue()
         self._wakeup = Event()
         self._ready = Event()
@@ -155,6 +160,12 @@ class AsyncCoopEngine:
         """Return completed GPU step timings in submission order."""
         return await self._run_query(lambda r: r.drain_telemetry(wait=wait))
 
+    def _release_render(self) -> None:
+        with self._state_lock:
+            self._active_renders -= 1
+            if self._active_renders == 0:
+                self._render_cond.notify_all()
+
     async def render_chat(
         self,
         model_id: str,
@@ -174,21 +185,46 @@ class AsyncCoopEngine:
                 raise RuntimeError("AsyncCoopEngine is not started")
             if model_id not in self._renderers:
                 raise KeyError(f"Unknown model_id {model_id!r}")
+            if self._active_renders >= self._max_concurrent_renders:
+                raise CoopQueueFullError("AsyncCoopEngine render queue is full")
             renderer, model_config = self._renderers[model_id]
             self._active_renders += 1
+
+        has_structured_content = any(
+            not isinstance(msg.get("content", ""), str) for msg in messages
+        )
+        is_mm = (
+            getattr(model_config, "supports_multimodal_inputs", False)
+            or has_structured_content
+        )
+        # Reuse native per-renderer executors so MM cache mutations remain
+        # serialized on `_mm_executor` and thread lifetime is bound strictly.
+        executor = getattr(renderer, "_mm_executor" if is_mm else "_executor", None)
+        if executor is None:
+            with self._state_lock:
+                if self._fallback_render_executor is None:
+                    self._fallback_render_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="coop-render"
+                    )
+                executor = self._fallback_render_executor
+
         try:
-            return await asyncio.to_thread(
+            fut: ConcurrentFuture[str | EngineInput] = executor.submit(
                 render_slot_chat,
                 renderer,
                 model_config,
                 messages,
                 add_generation_prompt=add_generation_prompt,
             )
-        finally:
-            with self._state_lock:
-                self._active_renders -= 1
-                if self._active_renders == 0:
-                    self._render_cond.notify_all()
+        except BaseException:
+            self._release_render()
+            raise
+        fut.add_done_callback(lambda _f: self._release_render())
+        try:
+            return await asyncio.wrap_future(fut)
+        except asyncio.CancelledError:
+            fut.cancel()
+            raise
 
     async def generate(
         self,
@@ -249,8 +285,10 @@ class AsyncCoopEngine:
 
     def _owner_loop(self) -> None:
         runner: CoopOfflineRunner | None = None
+        owned_renderers: list[Any] = []
         try:
-            runner = CoopOfflineRunner(self._config)
+            runner = CoopOfflineRunner(self._config, own_renderers=False)
+            owned_renderers = list(runner._external_renderers)
             self._runner = runner
             renderers = {
                 mid: (slot.input_processor.renderer, slot.input_processor.model_config)
@@ -270,8 +308,11 @@ class AsyncCoopEngine:
                 self._wakeup.clear()
                 self._drain_commands(runner)
                 if runner.has_unfinished_requests():
-                    outputs = runner.step()
-                    self._dispatch_outputs(outputs)
+                    outputs = runner.poll_step()
+                    if outputs:
+                        self._dispatch_outputs(outputs)
+                    elif not self._stop.is_set() and self._commands.empty():
+                        self._wakeup.wait(timeout=0.0005)
                 elif not self._stop.is_set() and self._commands.empty():
                     self._wakeup.wait(timeout=0.05)
         except BaseException as error:
@@ -286,12 +327,21 @@ class AsyncCoopEngine:
                 while self._active_renders > 0:
                     self._render_cond.wait()
                 self._renderers.clear()
+                fallback_exec = self._fallback_render_executor
+                self._fallback_render_executor = None
+            if fallback_exec is not None:
+                fallback_exec.shutdown(wait=True)
             self._fail_pending(RuntimeError("AsyncCoopEngine closed"))
             self._runner = None
             try:
                 runner.close()
             except Exception:
                 logger.exception("Failed to close CoopOfflineRunner on shutdown")
+            for renderer in reversed(owned_renderers):
+                try:
+                    renderer.shutdown()
+                except Exception:
+                    logger.exception("Failed to shut down Coop renderer on shutdown")
 
     def _drain_commands(self, runner: CoopOfflineRunner) -> None:
         for _ in range(self._max_commands_per_tick):

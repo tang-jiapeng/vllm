@@ -406,6 +406,16 @@ class CoopMultiModelWorker:
             stream_d = self._slot_stream(decode_slot)
             prefill_tokens = min(256, prefill_slot.model_runner.max_num_tokens)
             decode_tokens = 1
+            # On a shared global Graph pool, _dummy_run(prefill_tokens) would
+            # dispatch a 1-token-per-req Decode Graph if prefill_tokens <=
+            # max_num_reqs; refuse concurrent probing in that case.
+            if (
+                self.graph_pool_mode == "shared"
+                and prefill_slot.graph_captured
+                and decode_slot.graph_captured
+                and prefill_tokens <= prefill_slot.model_runner.max_num_reqs
+            ):
+                return 1.0, 1.0
 
             def run_pair(*, concurrent: bool) -> float:
                 start = torch.Event(device=self.device, enable_timing=True)

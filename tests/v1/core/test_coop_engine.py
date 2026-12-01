@@ -497,121 +497,116 @@ def test_coop_engine_enforces_owner_thread_and_recovers_after_failed_init(
 
 
 @pytest.mark.cpu_test
-def test_coop_out_of_order_completion_drr_and_peer_chunking():
+def test_coop_peer_chunking_preserves_cleanup_and_graph_encoder_guard(
+    make_tiny_model_args,
+):
     from types import SimpleNamespace
 
-    from vllm.v1.coop.engine_core import _PendingSlotStep
-    from vllm.v1.coop.telemetry import SpatialStats
-    from vllm.v1.outputs import AsyncModelRunnerOutput
+    from msgspec.structs import replace
 
-    class _FakeEvent:
-        def __init__(self, ready: bool) -> None:
-            self.ready = ready
-            self.synced = 0
+    from tests.v1.core.utils import new_kv_cache_group
+    from vllm.multimodal.inputs import (
+        MultiModalFeatureSpec,
+        MultiModalKwargsItem,
+        PlaceholderRange,
+    )
+    from vllm.v1.coop.engine_core import (
+        _min_atomic_schedule_tokens,
+        _step_may_replay_graph,
+    )
+    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+    from vllm.v1.request import Request, RequestStatus
+    from vllm.v1.structured_output import StructuredOutputManager
 
-        def query(self) -> bool:
-            return self.ready
+    cfg = EngineArgs(
+        **make_tiny_model_args(chunked_prefill=True, max_num_scheduled_tokens=1024)
+    ).create_engine_config()
+    cfg.scheduler_config.disable_chunked_mm_input = True
+    cfg.scheduler_config.max_num_batched_tokens = 1024
+    cfg.scheduler_config.max_num_seqs = 4
+    cfg.model_config.max_model_len = 1024
+    cfg.cache_config.num_gpu_blocks = 128
+    kv_spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=128,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer.0"], kv_spec)],
+    )
+    scheduler = Scheduler(
+        cfg,
+        kv_cache_config,
+        StructuredOutputManager(cfg),
+        block_size=16,
+    )
+    try:
+        # Admit and immediately finish one request so finished_req_ids is dirty.
+        req_done = Request.from_engine_core_request(
+            make_request("finished-1", prompt_len=2, max_tokens=2),
+            block_hasher=None,
+        )
+        scheduler.add_request(req_done)
+        scheduler.finish_requests(["finished-1"], RequestStatus.FINISHED_ABORTED)
 
-        def synchronize(self) -> None:
-            self.synced += 1
-            self.ready = True
+        # Configure encoder cache budget and admit an unchunkable 200-token image.
+        scheduler.max_num_encoder_input_tokens = 2048
+        scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=2048)
+        mm_feat = MultiModalFeatureSpec(
+            data=MultiModalKwargsItem.dummy(1),
+            modality="image",
+            identifier="img-1",
+            mm_position=PlaceholderRange(offset=0, length=200),
+        )
+        req_mm = Request.from_engine_core_request(
+            replace(
+                make_request("mm-1", prompt_len=210, max_tokens=2),
+                mm_features=[mm_feat],
+            ),
+            block_hasher=None,
+        )
+        scheduler.add_request(req_mm)
 
-    class _FakeAsyncOut(AsyncModelRunnerOutput):
-        def __init__(self, ready: bool) -> None:
-            self.copy_event = _FakeEvent(ready)
+        # Minimum atomic tokens covers length (200 > 64) in one pass without
+        # calling schedule() twice or dropping finished_req_ids.
+        assert _min_atomic_schedule_tokens(scheduler) == 200
+        orig = scheduler.max_num_scheduled_tokens
+        scheduler.max_num_scheduled_tokens = max(
+            64, _min_atomic_schedule_tokens(scheduler)
+        )
+        try:
+            sched_out = scheduler.schedule()
+        finally:
+            scheduler.max_num_scheduled_tokens = orig
+        assert "finished-1" in sched_out.finished_req_ids
+        assert sched_out.total_num_scheduled_tokens >= 200
 
-        def get_output(self):
-            return SimpleNamespace()
-
-        def get_kv_connector_output(self):
-            return None
-
-    class _FakeSched:
-        def __init__(self, *, decoding: bool, budget: int = 512) -> None:
-            self.scheduler_config = SimpleNamespace(enable_chunked_prefill=True)
-            self.max_num_scheduled_tokens = budget
-            self.waiting = [] if decoding else [SimpleNamespace()]
-            self.running = (
-                [SimpleNamespace(num_computed_tokens=10, num_prompt_tokens=8)]
-                if decoding
-                else []
+        # Shared-pool guard: a 1-token prompt continuation on existing context
+        # with scheduled_encoder_inputs is still Decode-Graph eligible on a
+        # decoder-only model and must return True.
+        req_ext = Request.from_engine_core_request(
+            make_request("ext-1", prompt_len=4, max_tokens=2),
+            block_hasher=None,
+        )
+        req_ext.num_computed_tokens = 2  # prior_computed = 1 after 1-token step
+        scheduler.requests["ext-1"] = req_ext
+        fake_worker_slot = SimpleNamespace(
+            graph_captured=True, captured_decode_max_reqs=4
+        )
+        fake_sched_out = SimpleNamespace(
+            total_num_scheduled_tokens=1,
+            num_scheduled_tokens={"ext-1": 1},
+            scheduled_encoder_inputs={"ext-1": [0]},
+        )
+        assert (
+            _step_may_replay_graph(
+                scheduler,
+                fake_worker_slot,  # type: ignore[arg-type]
+                fake_sched_out,  # type: ignore[arg-type]
             )
-            self.seen_budgets: list[int] = []
-            self.zero_on_clamp = False
-
-        def has_requests(self) -> bool:
-            return True
-
-        def schedule(self):
-            self.seen_budgets.append(self.max_num_scheduled_tokens)
-            tokens = (
-                0
-                if self.zero_on_clamp and self.max_num_scheduled_tokens < 512
-                else self.max_num_scheduled_tokens
-            )
-            return SimpleNamespace(total_num_scheduled_tokens=tokens)
-
-    engine = CoopEngineCore.__new__(CoopEngineCore)
-    slow_sched = _FakeSched(decoding=False)
-    fast_sched = _FakeSched(decoding=True)
-    slow_slot = SimpleNamespace(
-        spec=SimpleNamespace(model_id="slow", gpu_time_weight=1.0),
-        scheduler=slow_sched,
-    )
-    fast_slot = SimpleNamespace(
-        spec=SimpleNamespace(model_id="fast", gpu_time_weight=1.0),
-        scheduler=fast_sched,
-    )
-    engine.slots = {"slow": slow_slot, "fast": fast_slot}  # type: ignore[dict-item]
-    engine._slot_order = ("slow", "fast")
-    engine._next_slot_index = 0
-    engine._scheduling_policy = "gpu_time_drr"
-    engine._peer_aware_chunk_tokens = 64
-    engine._in_flight = {}
-    engine._in_flight_models = set()
-    engine._out_of_order_completions = 0
-    engine._ewma_decode_ms = {"slow": 50.0, "fast": 10.0}
-    engine._ewma_prefill_ms = {"slow": 500.0, "fast": 100.0}
-    engine._deficit_ms = {"slow": 0.0, "fast": 0.0}
-    engine._worker = SimpleNamespace(
-        spatial_stats=SpatialStats(configured_mode="complementary", enabled=True)
-    )
-
-    # 1. Out-of-order ready-first pop avoids synchronizing the unready slow slot.
-    slow_out = _FakeAsyncOut(ready=False)
-    fast_out = _FakeAsyncOut(ready=True)
-    dummy_sched_out = SimpleNamespace(total_num_scheduled_tokens=1)
-    engine._in_flight["slow"] = _PendingSlotStep(
-        "slow", slow_slot, dummy_sched_out, slow_out, 0, launch_order=0, expected_ms=500
-    )  # type: ignore[arg-type]
-    engine._in_flight["fast"] = _PendingSlotStep(
-        "fast", fast_slot, dummy_sched_out, fast_out, 0, launch_order=1, expected_ms=10
-    )  # type: ignore[arg-type]
-    engine._in_flight_models = {"slow", "fast"}
-    popped = engine._pop_ready_or_wait()
-    assert popped.model_id == "fast"
-    assert slow_out.copy_event.synced == 0
-    assert engine._out_of_order_completions == 1
-
-    # 2. GPU-time DRR dispatches fast (10 ms) more often than slow (50 ms).
-    engine._in_flight.clear()
-    engine._in_flight_models.clear()
-    counts = {"slow": 0, "fast": 0}
-    for _ in range(12):
-        picked = engine._pick_next_slot()
-        assert picked is not None
-        mid = picked.spec.model_id
-        counts[mid] += 1
-        engine._deficit_ms[mid] -= engine._ewma_decode_ms[mid]
-    assert counts["fast"] >= 8 and counts["slow"] >= 1
-
-    # 3. peer_aware_chunk_tokens clamps prefill while peer decodes and restores.
-    out_clamped = engine._schedule_slot("slow", slow_sched)  # type: ignore[arg-type]
-    assert out_clamped.total_num_scheduled_tokens == 64
-    assert slow_sched.max_num_scheduled_tokens == 512
-
-    # Atomic fallback to full budget if clamped schedule returns 0 tokens.
-    slow_sched.zero_on_clamp = True
-    out_fallback = engine._schedule_slot("slow", slow_sched)  # type: ignore[arg-type]
-    assert out_fallback.total_num_scheduled_tokens == 512
-    assert slow_sched.max_num_scheduled_tokens == 512
+            is True
+        )
+    finally:
+        scheduler.shutdown()

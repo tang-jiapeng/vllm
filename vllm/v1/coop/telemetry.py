@@ -54,14 +54,20 @@ class StepTelemetry:
     pipelined: bool = False
 
 
+@dataclass
+class _PendingTiming:
+    step: StepTelemetry
+    start: torch.Event | None
+    end: torch.Event | None
+    polled: bool = False
+
+
 class AsyncStepTimer:
     """Measure dispatches on one stream and retain the latest pending steps."""
 
     def __init__(self, device: torch.device, max_pending_steps: int = 1024) -> None:
         self._device = device
-        self._pending: deque[
-            tuple[StepTelemetry, torch.Event | None, torch.Event | None]
-        ] = deque(maxlen=max_pending_steps)
+        self._pending: deque[_PendingTiming] = deque(maxlen=max_pending_steps)
 
     def _record_event(self) -> torch.Event | None:
         try:
@@ -103,7 +109,37 @@ class AsyncStepTimer:
             exec_mode=exec_mode,
             num_padded_tokens=padded_tokens,
         )
-        self._pending.append((step, start, end))
+        self._pending.append(_PendingTiming(step, start, end))
+
+    def poll_completed_gpu_ms(self) -> list[StepTelemetry]:
+        """Return newly finished GPU timings out-of-order for EWMA updates.
+
+        Does not remove entries from `_pending`, preserving strict submission
+        order for `harvest_ready()`.
+        """
+        completed: list[StepTelemetry] = []
+        for entry in self._pending:
+            if entry.polled:
+                continue
+            if entry.start is not None and entry.end is not None:
+                try:
+                    if not entry.end.query():
+                        continue
+                    entry.step = replace(
+                        entry.step,
+                        gpu_ms=entry.start.elapsed_time(entry.end),
+                        completed_monotonic=monotonic(),
+                    )
+                    entry.polled = True
+                    completed.append(entry.step)
+                except RuntimeError as error:
+                    logger.warning_once(
+                        "Dropping a Coop GPU timing: %s", str(error), scope="process"
+                    )
+                    entry.polled = True
+            else:
+                entry.polled = True
+        return completed
 
     def harvest_ready(self, *, wait: bool = False) -> list[StepTelemetry]:
         """Return completed records in submission order.
@@ -115,11 +151,11 @@ class AsyncStepTimer:
         """
         if wait:
             seen: set[str] = set()
-            for step, _, end in reversed(self._pending):
-                if end is not None and step.model_id not in seen:
-                    seen.add(step.model_id)
+            for entry in reversed(self._pending):
+                if entry.end is not None and entry.step.model_id not in seen:
+                    seen.add(entry.step.model_id)
                     try:
-                        end.synchronize()
+                        entry.end.synchronize()
                     except RuntimeError as error:
                         logger.warning_once(
                             "Dropping a Coop GPU timing: %s",
@@ -129,14 +165,19 @@ class AsyncStepTimer:
 
         ready = []
         while self._pending:
-            step, start, end = self._pending[0]
-            if start is not None and end is not None:
+            entry = self._pending[0]
+            step = entry.step
+            if (
+                step.gpu_ms is None
+                and entry.start is not None
+                and entry.end is not None
+            ):
                 try:
-                    if not end.query():
+                    if not entry.end.query():
                         break
                     step = replace(
                         step,
-                        gpu_ms=start.elapsed_time(end),
+                        gpu_ms=entry.start.elapsed_time(entry.end),
                         completed_monotonic=monotonic(),
                     )
                 except RuntimeError as error:

@@ -12,6 +12,7 @@ from msgspec.structs import replace
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
+from vllm.multimodal.cache.base import MultiModalProcessorOnlyCache
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers import renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
@@ -96,11 +97,12 @@ class _FrontendSlot:
 
 
 class CoopOfflineRunner:
-    """Experimental offline text generation across eager single-GPU slots."""
+    """Experimental offline generation across single-GPU Coop slots."""
 
-    def __init__(self, config: CoopConfig) -> None:
+    def __init__(self, config: CoopConfig, *, own_renderers: bool = True) -> None:
         self._cleanup = ExitStack()
         self._slots: dict[str, _FrontendSlot] = {}
+        self._external_renderers: list[Any] = []
         try:
             self._engine = CoopEngineCore(config)
             self._cleanup.callback(self._engine.close)
@@ -108,7 +110,19 @@ class CoopOfflineRunner:
             for spec in config.slots:
                 cfg = spec.vllm_config
                 renderer = renderer_from_config(cfg)
-                self._cleanup.callback(renderer.shutdown)
+                # In-process Coop has no P1 receiver cache; switch sender caches
+                # to processor-only so repeated media always include full data.
+                if hasattr(renderer, "_join_mm_warmup"):
+                    renderer._join_mm_warmup()
+                mm_cache = getattr(renderer, "_mm_processor_cache", None)
+                if mm_cache is not None and not isinstance(
+                    mm_cache, MultiModalProcessorOnlyCache
+                ):
+                    renderer._mm_processor_cache = renderer._mm_processor_only_cache
+                if own_renderers:
+                    self._cleanup.callback(renderer.shutdown)
+                else:
+                    self._external_renderers.append(renderer)
                 input_processor = InputProcessor(cfg, renderer)
                 output_processor = OutputProcessor(
                     renderer.tokenizer,
@@ -120,6 +134,10 @@ class CoopOfflineRunner:
                     input_processor, output_processor
                 )
         except BaseException as error:
+            if not own_renderers:
+                for renderer in reversed(self._external_renderers):
+                    renderer.shutdown()
+                self._external_renderers.clear()
             self._close_after_error(error)
             raise
 
@@ -242,6 +260,15 @@ class CoopOfflineRunner:
         self._engine.check_running()
         try:
             return self._process_step(self._engine.step(), final_only=False)
+        except BaseException as error:
+            self._close_after_error(error)
+            raise
+
+    def poll_step(self) -> list[CoopOutput]:
+        """Advance runnable slots and harvest one ready step without blocking."""
+        self._engine.check_running()
+        try:
+            return self._process_step(self._engine.poll_step(), final_only=False)
         except BaseException as error:
             self._close_after_error(error)
             raise
