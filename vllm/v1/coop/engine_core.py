@@ -262,6 +262,8 @@ class CoopEngineCore:
                     allow_active_shrink=config.elastic_mode == "shared_vmm",
                     idle_after_ms=config.reclaim_idle_after_ms,
                     active_headroom_blocks=config.active_shrink_headroom_blocks,
+                    rebalance_cooldown_ms=config.vmm_rebalance_cooldown_ms,
+                    allow_tail_compaction=config.vmm_tail_compaction,
                 )
         except BaseException as error:
             self._fail(error)

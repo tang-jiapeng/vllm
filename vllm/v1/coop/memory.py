@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from vllm.v1.coop.slot import CacheBackend, EngineModelSlot, SlotState
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 if TYPE_CHECKING:
     from vllm.v1.coop.worker import CoopMultiModelWorker
@@ -190,19 +191,139 @@ class VMMKVPoolController:
         allow_active_shrink: bool = False,
         idle_after_ms: float = 0.0,
         active_headroom_blocks: int = 2,
+        rebalance_cooldown_ms: float = 0.0,
+        allow_tail_compaction: bool = False,
     ) -> None:
         assert worker.ledger is not None
         self.ledger = worker.ledger
         self._worker = worker
         self._replace_scheduler = replace_scheduler
         self._idle_seconds = idle_after_ms / 1000
+        self._rebalance_cooldown_s = rebalance_cooldown_ms / 1000
         self._active_headroom_blocks = active_headroom_blocks
         backend = next(iter(worker.slots.values())).memory.backend
         self._allow_active_shrink = allow_active_shrink and backend == "vmm"
+        self._allow_tail_compaction = (
+            allow_tail_compaction and self._allow_active_shrink
+        )
         self.stats = ElasticStats(backend)
 
     def _memory(self, slot: EngineModelSlot):
         return self._worker.slots[slot.spec.model_id].memory
+
+    def _min_protected_blocks(self, slot: EngineModelSlot, cache) -> int:
+        floor = cache.min_committed_blocks
+        if slot.spec.min_kv_fraction is not None:
+            floor_bytes = int(self.ledger.cache_budget * slot.spec.min_kv_fraction)
+            floor = max(floor, cache.blocks_within(floor_bytes))
+        return floor
+
+    def _supports_tail_compaction(self, slot: EngineModelSlot) -> bool:
+        groups = slot.scheduler.kv_cache_config.kv_cache_groups
+        if not groups:
+            return False
+        return all(
+            all(isinstance(spec, AttentionSpec) for spec in group.distinct_specs)
+            for group in groups
+        )
+
+    def compact_active_tail(self, slot: EngineModelSlot) -> int:
+        """Relocate live high-index blocks into low free blocks to unlock VMM shrink."""
+        if not self._allow_tail_compaction or not self._supports_tail_compaction(slot):
+            return 0
+        name = slot.spec.model_id
+        worker_slot = self._worker.slots[name]
+        mem = worker_slot.memory
+        gate = slot.committed_block_gate
+        cache = worker_slot.model_runner.extensible_kv_cache
+        if mem.state is not SlotState.SERVING or gate is None or cache is None:
+            return 0
+
+        pool = slot.scheduler.kv_cache_manager.block_pool
+        committed = gate.committed_blocks
+        live_count = sum(1 for blk in pool.blocks[1:committed] if blk.ref_cnt > 0)
+        min_floor = self._min_protected_blocks(slot, cache)
+        desired = max(min_floor, 1 + live_count + self._active_headroom_blocks)
+        if desired >= committed:
+            return 0
+        kept_bytes = cache.physical_bytes_for(desired)
+        if kept_bytes >= cache.physical_bytes:
+            return 0
+        target = min(committed, cache.blocks_within(kept_bytes))
+        if target >= committed:
+            return 0
+
+        live_high = [blk for blk in pool.blocks[target:committed] if blk.ref_cnt > 0]
+        if not live_high:
+            return 0
+        free_low = [blk for blk in pool.blocks[1:target] if blk.ref_cnt == 0]
+        if len(free_low) < len(live_high):
+            return 0
+
+        dst_blocks = free_low[: len(live_high)]
+        move_map = {src.block_id: dst for src, dst in zip(live_high, dst_blocks)}
+        src_ids = [src.block_id for src in live_high]
+        dst_ids = [dst.block_id for dst in dst_blocks]
+
+        coordinator = slot.scheduler.kv_cache_manager.coordinator
+        managers = coordinator.single_type_managers
+        affected_reqs: set[str] = set()
+        for mgr in managers:
+            for req_id, req_blocks in mgr.req_to_blocks.items():
+                if any(blk.block_id in move_map for blk in req_blocks):
+                    affected_reqs.add(req_id)
+
+        req_block_updates: dict[str, tuple[list[int], ...]] = {}
+        for req_id in affected_reqs:
+            updated_groups: list[list[int]] = []
+            for mgr in managers:
+                updated_groups.append(
+                    [
+                        move_map.get(blk.block_id, blk).block_id
+                        for blk in mgr.req_to_blocks[req_id]
+                    ]
+                )
+            req_block_updates[req_id] = tuple(updated_groups)
+
+        # Perform GPU block copy and device block-table update before mutating
+        # host metadata so a device failure leaves host state intact.
+        self._worker.compact_vmm_blocks(name, src_ids, dst_ids, req_block_updates)
+
+        for dst in dst_blocks:
+            pool._maybe_evict_cached_block(dst)
+        for src in live_high:
+            pool._maybe_evict_cached_block(src)
+
+        saved_refs = [src.ref_cnt for src in live_high]
+        pool.touch(dst_blocks)
+        for dst, ref_cnt in zip(dst_blocks, saved_refs):
+            dst.ref_cnt = ref_cnt
+
+        for mgr in managers:
+            for req_id in affected_reqs:
+                req_blocks = mgr.req_to_blocks[req_id]
+                first_moved: int | None = None
+                for idx, blk in enumerate(req_blocks):
+                    replacement = move_map.get(blk.block_id)
+                    if replacement is not None:
+                        req_blocks[idx] = replacement
+                        if first_moved is None:
+                            first_moved = idx
+                if first_moved is not None and req_id in mgr.num_cached_block:
+                    mgr.num_cached_block[req_id] = min(
+                        mgr.num_cached_block[req_id], first_moved
+                    )
+
+        for src in live_high:
+            src.ref_cnt = 1
+        pool.free_blocks(live_high)
+
+        self.stats = replace(
+            self.stats,
+            compaction_count=self.stats.compaction_count + 1,
+            compacted_blocks=self.stats.compacted_blocks + len(live_high),
+        )
+        return len(live_high)
 
     def reclaim(self, slot: EngineModelSlot) -> int:
         name = slot.spec.model_id
@@ -232,7 +353,9 @@ class VMMKVPoolController:
         )
         return freed
 
-    def shrink_active(self, slot: EngineModelSlot) -> int:
+    def shrink_active(
+        self, slot: EngineModelSlot, *, allow_compact: bool = True
+    ) -> int:
         """Non-destructively reclaim unused tail VMM granules from an active slot."""
         if not self._allow_active_shrink:
             return 0
@@ -244,9 +367,20 @@ class VMMKVPoolController:
         if mem.state is not SlotState.SERVING or gate is None or cache is None:
             return 0
 
-        target = gate.reclaimable_tail_target(
-            cache.min_committed_blocks, self._active_headroom_blocks
-        )
+        min_floor = self._min_protected_blocks(slot, cache)
+        target = gate.reclaimable_tail_target(min_floor, self._active_headroom_blocks)
+        if (
+            allow_compact
+            and self._allow_tail_compaction
+            and (
+                target >= gate.committed_blocks
+                or cache.physical_bytes_for(target) >= cache.physical_bytes
+            )
+            and self.compact_active_tail(slot) > 0
+        ):
+            target = gate.reclaimable_tail_target(
+                min_floor, self._active_headroom_blocks
+            )
         if target >= gate.committed_blocks:
             return 0
         kept_bytes = cache.physical_bytes_for(target)
@@ -267,6 +401,7 @@ class VMMKVPoolController:
             gate.resize(old_blocks)
             return 0
         self.ledger.shrink_slot(name, freed)
+        mem.last_rebalance_monotonic = monotonic()
         self.stats = replace(
             self.stats,
             active_shrink_count=self.stats.active_shrink_count + 1,
@@ -295,6 +430,7 @@ class VMMKVPoolController:
             return 0
         self.ledger.grant_slot(name, added)
         gate.resize(blocks)
+        mem.last_rebalance_monotonic = monotonic()
         return added
 
     def rehydrate(
@@ -395,7 +531,8 @@ class VMMKVPoolController:
 
         if remaining > 0 and self._allow_active_shrink:
             # Active VMM tail shrinking only touches ref_cnt==0 tail blocks and
-            # synchronizes before unmapping, so in-flight and warm-idle peers stay safe.
+            # synchronizes before unmapping, so in-flight and warm-idle peers stay safe;
+            # live tail compaction runs only when the donor is not in-flight.
             active_donors = sorted(
                 (
                     slot
@@ -403,6 +540,11 @@ class VMMKVPoolController:
                     if slot is not target
                     and self._memory(slot).state is SlotState.SERVING
                     and not slot.scheduler.waiting
+                    and (
+                        self._rebalance_cooldown_s <= 0.0
+                        or (now - self._memory(slot).last_rebalance_monotonic)
+                        >= self._rebalance_cooldown_s
+                    )
                     and slot.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
                     > self._active_headroom_blocks
                 ),
@@ -410,7 +552,9 @@ class VMMKVPoolController:
                 reverse=True,
             )
             for donor in active_donors:
-                freed = self.shrink_active(donor)
+                freed = self.shrink_active(
+                    donor, allow_compact=donor.spec.model_id not in excluded
+                )
                 remaining -= freed
                 if remaining <= 0:
                     return reclaimed_idle

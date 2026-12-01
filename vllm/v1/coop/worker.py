@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from threading import Lock, get_ident
@@ -576,6 +576,37 @@ class CoopMultiModelWorker:
             cache.warmup_committable_blocks = cache.num_committed_blocks
             slot.memory.physical_cache_bytes = cache.physical_bytes
         return freed
+
+    def compact_vmm_blocks(
+        self,
+        model_id: str,
+        src_ids: Sequence[int],
+        dst_ids: Sequence[int],
+        req_block_updates: Mapping[str, tuple[list[int], ...]],
+    ) -> None:
+        """Relocate live tail KV blocks into low-index free blocks on GPU."""
+        if not src_ids:
+            return
+        slot = self.slots[model_id]
+        runner = slot.model_runner
+        cache = runner.extensible_kv_cache
+        assert cache is not None
+        with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
+            src_t = torch.tensor(src_ids, dtype=torch.long, device=self.device)
+            dst_t = torch.tensor(dst_ids, dtype=torch.long, device=self.device)
+            committed = cache.num_committed_blocks
+            for seg_idx, stride in enumerate(cache.segment_strides):
+                raw = cache.buffer.segment_view(seg_idx)
+                blocks_view = raw[: committed * stride].view(committed, stride)
+                blocks_view.index_copy_(0, dst_t, blocks_view.index_select(0, src_t))
+            for req_id, updated_ids in req_block_updates.items():
+                req_index = runner.req_states.req_id_to_index.get(req_id)
+                if req_index is not None:
+                    runner.block_tables.append_block_ids(
+                        req_index, updated_ids, overwrite=True
+                    )
+            if req_block_updates:
+                runner.block_tables.apply_staged_writes()
 
     def rebuild_slot_cache(self, model_id: str, budget: int, limit: int) -> None:
         slot = self.slots[model_id]
