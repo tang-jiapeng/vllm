@@ -231,7 +231,7 @@ class VMMKVPoolController:
             return 0
 
         target = gate.reclaimable_tail_target(
-            mem.min_committed_blocks, self._active_headroom_blocks
+            cache.min_committed_blocks, self._active_headroom_blocks
         )
         if target >= gate.committed_blocks:
             return 0
@@ -377,12 +377,13 @@ class VMMKVPoolController:
                 return reclaimed_idle
 
         if remaining > 0 and self._allow_active_shrink:
+            # Active VMM tail shrinking only touches ref_cnt==0 tail blocks and
+            # synchronizes before unmapping, so in-flight peers remain safe.
             active_donors = sorted(
                 (
                     slot
                     for slot in slots.values()
                     if slot is not target
-                    and slot.spec.model_id not in excluded
                     and self._memory(slot).state is SlotState.SERVING
                     and slot.scheduler.has_requests()
                     and not slot.scheduler.waiting
@@ -464,7 +465,8 @@ class VMMKVPoolController:
                 mem.idle_since_monotonic = now
 
         for model_id, slot in slots.items():
-            if model_id in excluded:
+            gate = slot.committed_block_gate
+            if gate is None and model_id in excluded:
                 continue
             mem = self._memory(slot)
             if mem.state is not SlotState.SERVING:
@@ -472,7 +474,6 @@ class VMMKVPoolController:
             shortfall = _waiting_block_shortfall(slot)
             if shortfall <= 0:
                 continue
-            gate = slot.committed_block_gate
             scheduler = slot.scheduler
             if gate is None and (scheduler.running or scheduler.finished_req_ids):
                 continue
