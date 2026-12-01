@@ -71,6 +71,8 @@ class AsyncCoopEngine:
 
     async def start(self) -> None:
         """Initialize all slots on the owner thread and start stepping."""
+        if self._stop.is_set():
+            raise RuntimeError("AsyncCoopEngine is closed")
         if self._thread is not None:
             return
         self._thread = Thread(
@@ -219,13 +221,13 @@ class AsyncCoopEngine:
         self._ready.set()
         try:
             while not self._stop.is_set():
+                self._wakeup.clear()
                 self._drain_commands(runner)
                 if runner.has_unfinished_requests():
                     outputs = runner.step()
                     self._dispatch_outputs(outputs)
-                else:
+                elif not self._stop.is_set() and self._commands.empty():
                     self._wakeup.wait(timeout=0.05)
-                    self._wakeup.clear()
         except BaseException as error:
             self._fatal_error = error
             logger.exception("AsyncCoopEngine owner loop failed")

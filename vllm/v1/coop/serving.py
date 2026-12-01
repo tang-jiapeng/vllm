@@ -65,13 +65,22 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         if config_path.suffix.lower() == ".json"
         else yaml.safe_load(config_path.read_text())
     )
-    if not isinstance(raw, dict) or not raw.get("slots"):
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("slots"), list)
+        or not raw["slots"]
+    ):
         raise ValueError("Coop config file must define a non-empty 'slots' list")
 
     slots: list[SlotSpec] = []
     for entry in raw["slots"]:
         model_id = entry["model_id"]
         engine_kwargs: dict[str, Any] = dict(entry.get("engine_args", {}))
+        if "compilation_config" in engine_kwargs:
+            raise ValueError(
+                "Configure Graphs via 'cudagraph_decode_only' instead of "
+                "'compilation_config'"
+            )
         engine_kwargs.setdefault("model", entry["model"])
         engine_kwargs.setdefault("language_model_only", True)
         engine_kwargs.setdefault("enable_chunked_prefill", True)
@@ -249,7 +258,8 @@ def build_coop_app(
                 final = out
         except (ValueError, VLLMValidationError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        assert final is not None
+        if final is None:
+            raise HTTPException(status_code=503, detail="Request cancelled")
         choice = final.outputs[0]
         prompt_tokens = len(final.prompt_token_ids or ())
         completion_tokens = len(choice.token_ids)
@@ -275,9 +285,12 @@ def build_coop_app(
     @app.post("/v1/chat/completions", response_model=None)
     async def chat_completions(req: _ChatCompletionRequest) -> Any:
         _check_model(engine, req.model)
-        prompt = await engine.render_chat(
-            req.model, [m.model_dump() for m in req.messages]
-        )
+        try:
+            prompt = await engine.render_chat(
+                req.model, [m.model_dump() for m in req.messages]
+            )
+        except (ValueError, VLLMValidationError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         params = _sampling_params(req)
         req_id = f"chatcmpl-{uuid4().hex}"
         created = int(time.time())
@@ -323,7 +336,8 @@ def build_coop_app(
                 final = out
         except (ValueError, VLLMValidationError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
-        assert final is not None
+        if final is None:
+            raise HTTPException(status_code=503, detail="Request cancelled")
         choice = final.outputs[0]
         prompt_tokens = len(final.prompt_token_ids or ())
         completion_tokens = len(choice.token_ids)

@@ -63,6 +63,8 @@ class CoopConfig:
             )
         if self.elastic_mode == "shared_vmm" and self.elastic_backend == "rebuild":
             raise ValueError("shared_vmm requires elastic_backend='auto' or 'vmm'")
+        if self.spatial_mode != "off" and not self.async_pipeline:
+            raise ValueError("spatial_mode requires async_pipeline=True")
 
         fractions = [
             slot.static_cache_fraction

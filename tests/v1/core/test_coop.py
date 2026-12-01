@@ -216,6 +216,13 @@ def test_coop_accepts_per_slot_decode_graph_and_async_pipeline(make_config):
             elastic_backend="rebuild",
         )
 
+    with pytest.raises(ValueError, match="async_pipeline"):
+        CoopConfig(
+            (SlotSpec("a", eager_cfg),),
+            device_soft_limit_bytes=8 << 30,
+            spatial_mode="auto",
+        )
+
 
 @pytest.mark.parametrize(
     ("second_fraction", "error"), [(None, "remains"), (0.5, "sum")]
