@@ -16,6 +16,19 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
+class SpatialStats:
+    """Profiling-gated multi-stream spatial co-execution state and counters."""
+
+    configured_mode: str = "off"
+    enabled: bool = False
+    probe_serial_ms: float | None = None
+    probe_concurrent_ms: float | None = None
+    probe_speedup: float | None = None
+    overlapped_steps: int = 0
+    serialized_steps: int = 0
+
+
+@dataclass(frozen=True)
 class StepTelemetry:
     """A scheduled step with host timings and optional completed GPU timing.
 
@@ -99,8 +112,10 @@ class AsyncStepTimer:
 
         """
         if wait:
-            for _, _, end in reversed(self._pending):
-                if end is not None:
+            seen: set[str] = set()
+            for step, _, end in reversed(self._pending):
+                if end is not None and step.model_id not in seen:
+                    seen.add(step.model_id)
                     try:
                         end.synchronize()
                     except RuntimeError as error:
@@ -109,7 +124,6 @@ class AsyncStepTimer:
                             str(error),
                             scope="process",
                         )
-                    break
 
         ready = []
         while self._pending:

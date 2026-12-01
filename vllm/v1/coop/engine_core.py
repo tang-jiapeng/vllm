@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from threading import Lock, get_ident
 from time import monotonic
 from traceback import clear_frames
@@ -28,7 +29,7 @@ from vllm.v1.coop.slot import (
     SlotState,
     WorkerModelSlot,
 )
-from vllm.v1.coop.telemetry import StepTelemetry
+from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -97,6 +98,7 @@ class _PendingSlotStep:
     scheduled: SchedulerOutput
     raw_output: ModelRunnerOutput | AsyncModelRunnerOutput
     cleaned_count: int
+    is_prefill: bool = False
 
 
 def _count_decode_and_prefill(
@@ -136,6 +138,8 @@ class CoopEngineCore:
         self._in_flight: deque[_PendingSlotStep] = deque()
         self._in_flight_models: set[str] = set()
         self._next_step_id = 0
+        self._overlapped_steps = 0
+        self._serialized_steps = 0
         self._memory_controller: VMMKVPoolController | None = None
         try:
             self._worker = CoopMultiModelWorker(config)
@@ -330,6 +334,15 @@ class CoopEngineCore:
             return ElasticStats("static")
         return self._memory_controller.stats
 
+    def spatial_stats(self) -> SpatialStats:
+        """Return profiling-gated spatial co-execution state and counters."""
+        self.check_running()
+        return dataclass_replace(
+            self._worker.spatial_stats,
+            overlapped_steps=self._overlapped_steps,
+            serialized_steps=self._serialized_steps,
+        )
+
     def step(self) -> CoopStepResult:
         """Advance one runnable slot and return native request outputs."""
         self.check_running()
@@ -395,11 +408,30 @@ class CoopEngineCore:
                 pipelined=pipelined,
             )
             self._next_step_id += 1
+            is_prefill = num_prefill_tokens > 0
+            wait_for_stream = None
+            if self._in_flight:
+                prev = self._in_flight[-1]
+                complementary = (
+                    prev.is_prefill != is_prefill
+                    and prev.scheduled.total_num_scheduled_tokens > 0
+                    and scheduled.total_num_scheduled_tokens > 0
+                )
+                if self._worker.spatial_stats.enabled and complementary:
+                    self._overlapped_steps += 1
+                else:
+                    wait_for_stream = self._worker.slots[prev.model_id].compute_stream
+                    self._serialized_steps += 1
             raw_output = self._worker.launch_slot_step(
-                model_id, scheduled, telemetry=telemetry
+                model_id,
+                scheduled,
+                telemetry=telemetry,
+                wait_for_stream=wait_for_stream,
             )
         self._in_flight.append(
-            _PendingSlotStep(model_id, slot, scheduled, raw_output, len(cleaned))
+            _PendingSlotStep(
+                model_id, slot, scheduled, raw_output, len(cleaned), is_prefill
+            )
         )
         self._in_flight_models.add(model_id)
 

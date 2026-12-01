@@ -51,6 +51,10 @@ class CoopConfig:
     """Minimum idle time in milliseconds before reclaiming an idle slot."""
     active_shrink_headroom_blocks: int = Field(default=2, ge=0)
     """Free tail blocks kept above live blocks during active VMM shrinking."""
+    spatial_mode: Literal["off", "auto", "complementary"] = Field(default="off")
+    """Multi-stream spatial co-execution mode (`off`, `auto`, `complementary`)."""
+    spatial_min_speedup_ratio: float = Field(default=1.02, gt=0, allow_inf_nan=False)
+    """Minimum probe speedup ratio required for `spatial_mode='auto'` to enable."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:

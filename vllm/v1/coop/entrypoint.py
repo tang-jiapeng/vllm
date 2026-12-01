@@ -19,7 +19,7 @@ from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.engine_core import CoopEngineCore, CoopStepResult
 from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
 from vllm.v1.coop.slot import RequestHandle
-from vllm.v1.coop.telemetry import StepTelemetry
+from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
 from vllm.v1.engine import FinishReason
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
@@ -171,6 +171,10 @@ class CoopOfflineRunner:
     def elastic_stats(self) -> ElasticStats:
         """Return completed elastic cache maintenance statistics."""
         return self._engine.elastic_stats()
+
+    def spatial_stats(self) -> SpatialStats:
+        """Return profiling-gated spatial co-execution state and counters."""
+        return self._engine.spatial_stats()
 
     def step(self) -> list[CoopOutput]:
         """Advance at most one slot and return newly available outputs."""

@@ -6,7 +6,7 @@ from vllm.v1.coop.config import CoopConfig, SlotSpec
 from vllm.v1.coop.entrypoint import CoopOfflineRunner, CoopOutput
 from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
 from vllm.v1.coop.slot import RequestHandle
-from vllm.v1.coop.telemetry import StepTelemetry
+from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
 
 __all__ = [
     "CoopConfig",
@@ -16,5 +16,6 @@ __all__ = [
     "MemoryLedgerSnapshot",
     "RequestHandle",
     "SlotSpec",
+    "SpatialStats",
     "StepTelemetry",
 ]
