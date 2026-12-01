@@ -57,6 +57,16 @@ class ServeSubcommand(CLISubcommand):
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
 
+        if getattr(args, "coop_config", None):
+            from vllm.v1.coop.serving import serve_coop_config
+
+            serve_coop_config(
+                args.coop_config,
+                host=args.host or "0.0.0.0",
+                port=args.port,
+            )
+            return
+
         if getattr(args, "grpc", False):
             from vllm.entrypoints.launchers.grpc_server import serve_grpc
 
@@ -171,6 +181,15 @@ class ServeSubcommand(CLISubcommand):
         )
 
         serve_parser = make_arg_parser(serve_parser)
+        serve_parser.add_argument(
+            "--coop-config",
+            type=str,
+            default=None,
+            help=(
+                "Path to a YAML or JSON Coop multi-model configuration file. "
+                "When set, serves all configured co-resident models in one process."
+            ),
+        )
         serve_parser.epilog = VLLM_SUBCMD_PARSER_EPILOG.format(subcmd=self.name)
         return serve_parser
 
