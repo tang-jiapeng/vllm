@@ -118,8 +118,9 @@ class CoopEngineCore:
         self.slots: dict[str, EngineModelSlot] = {}
         self._slot_order = tuple(slot.model_id for slot in config.slots)
         self._next_slot_index = 0
-        self._async_pipeline = config.async_pipeline and len(self._slot_order) > 1
-        self._pipeline_depth = 2 if self._async_pipeline else 1
+        self._pipeline_depth = (
+            2 if config.async_pipeline and len(self._slot_order) > 1 else 1
+        )
         self._in_flight: deque[_PendingSlotStep] = deque()
         self._in_flight_models: set[str] = set()
         self._next_step_id = 0
@@ -244,6 +245,13 @@ class CoopEngineCore:
         self.check_running()
         return self._worker.step_timer.harvest_ready(wait=wait)
 
+    def has_unfinished_requests(self) -> bool:
+        """Return whether any slot has queued, running, or in-flight work."""
+        self.check_running()
+        return bool(self._in_flight) or any(
+            slot.scheduler.has_requests() for slot in self.slots.values()
+        )
+
     def step(self) -> CoopStepResult:
         """Advance one runnable slot and return native request outputs."""
         self.check_running()
@@ -322,9 +330,8 @@ class CoopEngineCore:
                 model_output = raw_output.get_output()
             else:
                 model_output = raw_output
-            outputs.extend(
-                self._apply_cancellations(exclude_models=self._in_flight_models)
-            )
+        outputs.extend(self._apply_cancellations(exclude_models=self._in_flight_models))
+        with use_slot_context(pending.slot.spec, worker_slot.lane_id):
             updated = scheduler.update_from_output(pending.scheduled, model_output)
             for batch in updated.values():
                 for output in batch.outputs:

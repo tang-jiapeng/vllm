@@ -159,6 +159,10 @@ class CoopOfflineRunner:
         """Return completed GPU step timings in submission order."""
         return self._engine.drain_telemetry(wait=wait)
 
+    def has_unfinished_requests(self) -> bool:
+        """Return whether any slot has queued, running, or in-flight work."""
+        return self._engine.has_unfinished_requests()
+
     def step(self) -> list[CoopOutput]:
         """Advance at most one slot and return newly available outputs."""
         self._engine.check_running()

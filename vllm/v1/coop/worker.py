@@ -259,7 +259,13 @@ class CoopMultiModelWorker:
 
     def _release_slot_graphs(self, slots: list[WorkerModelSlot]) -> None:
         # Runner shutdown resets the shared pool; release all graphs first.
-        torch.accelerator.synchronize(self.device)
+        try:
+            torch.accelerator.synchronize(self.device)
+        except RuntimeError:
+            logger.warning(
+                "Coop device synchronize failed before releasing Graphs",
+                exc_info=True,
+            )
         for slot in slots:
             manager = slot.model_runner.cudagraph_manager
             if manager is not None:
@@ -376,8 +382,6 @@ class CoopMultiModelWorker:
         """Release the runners and shared runtime after all slot work stops."""
         if get_ident() != self._owner_thread:
             raise RuntimeError("Coop worker must be closed by its owner thread")
-        if hasattr(self, "device") and self.slots:
-            torch.accelerator.synchronize(self.device)
         self._cleanup.close()
 
 
