@@ -143,9 +143,12 @@ class CoopEngineCore:
             self._cleanup.callback(self.slots.clear)
             self._cleanup.callback(self._shutdown_schedulers)
             for worker_slot in self._worker.slots.values():
-                scheduler, gate = self._build_scheduler(worker_slot)
+                scheduler, gate, manager = self._build_scheduler(worker_slot)
                 self.slots[worker_slot.spec.model_id] = EngineModelSlot(
-                    worker_slot.spec, scheduler, committed_block_gate=gate
+                    worker_slot.spec,
+                    scheduler,
+                    committed_block_gate=gate,
+                    structured_output_manager=manager,
                 )
             if config.elastic_mode != "static":
                 self._memory_controller = VMMKVPoolController(
@@ -161,7 +164,7 @@ class CoopEngineCore:
 
     def _build_scheduler(
         self, worker_slot: WorkerModelSlot
-    ) -> tuple[Scheduler, CommittedBlockGate | None]:
+    ) -> tuple[Scheduler, CommittedBlockGate | None, StructuredOutputManager]:
         spec = worker_slot.spec
         cfg = spec.vllm_config
         cache = worker_slot.scheduler_kv_cache_config
@@ -170,7 +173,6 @@ class CoopEngineCore:
             if not cache.kv_cache_groups:
                 cfg.scheduler_config.enable_chunked_prefill = False
             manager = StructuredOutputManager(cfg)
-            self._cleanup.callback(manager.clear_backend)
             block_size, hash_block_size = resolve_kv_cache_block_sizes(cache, cfg)
             scheduler = Scheduler(
                 cfg,
@@ -186,16 +188,24 @@ class CoopEngineCore:
                     scheduler.kv_cache_manager.block_pool,
                     extensible.num_committed_blocks,
                 )
-        return scheduler, gate
+        return scheduler, gate, manager
 
     def _replace_scheduler(self, slot: EngineModelSlot) -> None:
         slot.scheduler.shutdown()
+        if slot.structured_output_manager is not None:
+            slot.structured_output_manager.clear_backend()
         worker_slot = self._worker.slots[slot.spec.model_id]
-        slot.scheduler, slot.committed_block_gate = self._build_scheduler(worker_slot)
+        (
+            slot.scheduler,
+            slot.committed_block_gate,
+            slot.structured_output_manager,
+        ) = self._build_scheduler(worker_slot)
 
     def _shutdown_schedulers(self) -> None:
         for slot in self.slots.values():
             slot.scheduler.shutdown()
+            if slot.structured_output_manager is not None:
+                slot.structured_output_manager.clear_backend()
 
     def check_admission(self, model_id: str) -> EngineModelSlot:
         """Check a slot's capacity before preparing a request."""

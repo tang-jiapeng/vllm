@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from vllm.v1.coop.kv_cache import CommittedBlockGate
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.structured_output import StructuredOutputManager
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 CacheBackend = Literal["static", "vmm", "rebuild"]
@@ -80,6 +81,7 @@ class EngineModelSlot:
     scheduler: "Scheduler"
     generation: int = 0
     committed_block_gate: "CommittedBlockGate | None" = None
+    structured_output_manager: "StructuredOutputManager | None" = None
 
 
 @dataclass(frozen=True)

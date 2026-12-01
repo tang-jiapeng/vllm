@@ -405,15 +405,18 @@ class ExtensibleTensor:
         for old, new in zip(self._committed, sizes):
             if not 0 <= new <= old:
                 raise ValueError(f"Cannot shrink segment from {old} to {new} bytes.")
+        new_sizes = list(sizes)
+        if new_sizes == self._committed:
+            return 0
         g = self._buffer.granularity
         keep_granules: set[int] = set()
-        for offset, size in zip(self._segment_offsets, sizes):
+        for offset, size in zip(self._segment_offsets, new_sizes):
             if size > 0:
                 first = offset // g
                 last = (offset + size + g - 1) // g
                 keep_granules.update(range(first, last))
         freed = self._buffer.uncommit_except(keep_granules)
-        self._committed = list(sizes)
+        self._committed = new_sizes
         return freed
 
     def release_physical(self) -> None:

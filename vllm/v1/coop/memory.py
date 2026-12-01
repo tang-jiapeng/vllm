@@ -235,7 +235,12 @@ class VMMKVPoolController:
         )
         if target >= gate.committed_blocks:
             return 0
-        if cache.physical_bytes_for(target) >= cache.physical_bytes:
+        kept_bytes = cache.physical_bytes_for(target)
+        if kept_bytes >= cache.physical_bytes:
+            return 0
+        # Keep every block that fits inside the retained granules at zero extra cost.
+        target = min(gate.committed_blocks, cache.blocks_within(kept_bytes))
+        if target >= gate.committed_blocks:
             return 0
 
         start = monotonic()
@@ -378,14 +383,13 @@ class VMMKVPoolController:
 
         if remaining > 0 and self._allow_active_shrink:
             # Active VMM tail shrinking only touches ref_cnt==0 tail blocks and
-            # synchronizes before unmapping, so in-flight peers remain safe.
+            # synchronizes before unmapping, so in-flight and warm-idle peers stay safe.
             active_donors = sorted(
                 (
                     slot
                     for slot in slots.values()
                     if slot is not target
                     and self._memory(slot).state is SlotState.SERVING
-                    and slot.scheduler.has_requests()
                     and not slot.scheduler.waiting
                 ),
                 key=lambda s: self._memory(s).physical_cache_bytes,
@@ -399,7 +403,7 @@ class VMMKVPoolController:
 
         if remaining > 0 and not allow_partial:
             for donor, freed in reclaimed_idle:
-                self.rehydrate(donor, freed)
+                self.rehydrate(donor, freed, bump_generation=False)
             return None
         return reclaimed_idle
 
@@ -432,7 +436,7 @@ class VMMKVPoolController:
         available = self.ledger.available_cache_bytes
         if available < min_bytes:
             for donor, freed in donors:
-                self.rehydrate(donor, freed)
+                self.rehydrate(donor, freed, bump_generation=False)
             raise ValueError(
                 f"Coop slot {name!r} needs at least {min_bytes} cache bytes "
                 f"to wake, but only {available} bytes are available"
@@ -442,7 +446,7 @@ class VMMKVPoolController:
             self.rehydrate(slot, wake_budget)
         except (RuntimeError, ValueError):
             for donor, freed in donors:
-                self.rehydrate(donor, freed)
+                self.rehydrate(donor, freed, bump_generation=False)
             raise
 
     def maintain(
