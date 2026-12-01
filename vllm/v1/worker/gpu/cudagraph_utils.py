@@ -173,6 +173,7 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        graph_pool: tuple[int, int] | None = None,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
@@ -201,7 +202,11 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
-        self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
+        self.pool = (
+            graph_pool
+            if graph_pool is not None
+            else (current_platform.get_global_graph_pool() if cudagraph_mode else None)
+        )
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
         self.capture_stream: torch.cuda.Stream | None = None
@@ -650,6 +655,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        graph_pool: tuple[int, int] | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -659,6 +665,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            graph_pool=graph_pool,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []

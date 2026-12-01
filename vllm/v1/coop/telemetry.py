@@ -21,11 +21,13 @@ class SpatialStats:
 
     configured_mode: str = "off"
     enabled: bool = False
+    graph_pool_mode: str = "shared"
     probe_serial_ms: float | None = None
     probe_concurrent_ms: float | None = None
     probe_speedup: float | None = None
     overlapped_steps: int = 0
     serialized_steps: int = 0
+    out_of_order_completions: int = 0
 
 
 @dataclass(frozen=True)
