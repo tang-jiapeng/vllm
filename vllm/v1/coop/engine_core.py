@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from threading import Lock, get_ident
-from time import monotonic
+from time import monotonic, sleep
 from traceback import clear_frames
 
 from msgspec.structs import replace
@@ -559,6 +559,22 @@ class CoopEngineCore:
             slot = self._pick_next_slot()
             if slot is None:
                 return
+            # On a single serialized stream under gpu_time_drr, do not launch a
+            # negative-deficit slow slot ahead of an in-flight fast slot that
+            # still holds strictly higher normalized GPU-time credit.
+            if (
+                self._scheduling_policy == "gpu_time_drr"
+                and not self._worker.spatial_stats.enabled
+                and self._in_flight
+            ):
+                cand_mid = slot.spec.model_id
+                cand_score = self._deficit_ms[cand_mid] / slot.spec.gpu_time_weight
+                if cand_score < 0.0 and any(
+                    (self._deficit_ms[mid] / p.slot.spec.gpu_time_weight) > cand_score
+                    and p.slot.scheduler.has_requests()
+                    for mid, p in self._in_flight.items()
+                ):
+                    return
             self._launch_slot(slot)
 
     def _has_peer_decoding(self, model_id: str) -> bool:
@@ -630,6 +646,10 @@ class CoopEngineCore:
             wait_for_streams = []
             if self._in_flight:
                 overlapped_any = False
+                allow_all = (
+                    self._worker.spatial_stats.configured_mode == "concurrent"
+                    and self._worker.spatial_stats.enabled
+                )
                 for other in self._in_flight.values():
                     # Shared global CUDA/HIP Graph pool forbids concurrent
                     # Graph replays; per_slot isolated pools allow them.
@@ -638,13 +658,14 @@ class CoopEngineCore:
                         and other.uses_graph
                         and uses_graph
                     )
-                    complementary = (
-                        other.is_prefill != is_prefill
+                    can_overlap = (
+                        self._worker.spatial_stats.enabled
                         and not graph_conflict
                         and other.scheduled.total_num_scheduled_tokens > 0
                         and scheduled.total_num_scheduled_tokens > 0
+                        and (allow_all or other.is_prefill != is_prefill)
                     )
-                    if self._worker.spatial_stats.enabled and complementary:
+                    if can_overlap:
                         overlapped_any = True
                     else:
                         other_stream = self._worker.slots[other.model_id].compute_stream
@@ -708,25 +729,29 @@ class CoopEngineCore:
             entries = list(self._in_flight.values())
             if len(entries) == 1 or not self._worker.spatial_stats.enabled:
                 target = min(entries, key=lambda p: p.launch_order)
-            else:
-                now = monotonic()
-                target = min(
-                    entries,
-                    key=lambda p: max(
-                        0.0,
-                        p.expected_ms - (now - p.submitted_monotonic) * 1_000.0,
-                    ),
+                event = (
+                    getattr(target.raw_output, "copy_event", None)
+                    if isinstance(target.raw_output, AsyncModelRunnerOutput)
+                    else None
                 )
-            event = (
-                getattr(target.raw_output, "copy_event", None)
-                if isinstance(target.raw_output, AsyncModelRunnerOutput)
-                else None
-            )
-            if event is not None:
-                event.synchronize()
-                pending = self._find_ready() or target
+                if event is not None:
+                    event.synchronize()
+                    pending = self._find_ready() or target
+                else:
+                    pending = target
             else:
-                pending = target
+                has_events = all(
+                    isinstance(p.raw_output, AsyncModelRunnerOutput)
+                    and getattr(p.raw_output, "copy_event", None) is not None
+                    for p in entries
+                )
+                if has_events:
+                    # Poll non-blockingly with a 0.5 ms sleep so whichever
+                    # independent stream finishes first is harvested right away.
+                    while (pending := self._find_ready()) is None:
+                        sleep(0.0005)
+                else:
+                    pending = min(entries, key=lambda p: p.launch_order)
         oldest_order = min(p.launch_order for p in self._in_flight.values())
         if pending.launch_order > oldest_order:
             self._out_of_order_completions += 1

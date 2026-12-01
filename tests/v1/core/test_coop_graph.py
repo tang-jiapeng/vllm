@@ -368,7 +368,8 @@ def test_coop_per_slot_graph_pool_and_gpu_time_drr_parity(tiny_graph_model):
         return tokens, stats
 
     base_tokens, _ = run("shared", "round_robin", "off")
-    per_slot_tokens, stats = run("per_slot", "gpu_time_drr", "complementary")
+    per_slot_tokens, stats = run("per_slot", "gpu_time_drr", "concurrent")
     assert per_slot_tokens == base_tokens
     assert stats.graph_pool_mode == "per_slot"
     assert stats.enabled is True
+    assert stats.overlapped_steps >= 1

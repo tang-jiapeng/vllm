@@ -369,9 +369,9 @@ class CoopMultiModelWorker:
                 graph_pool_mode=config.graph_pool_mode,
             )
             return
-        if config.spatial_mode == "complementary":
+        if config.spatial_mode in ("complementary", "concurrent"):
             self.spatial_stats = SpatialStats(
-                configured_mode="complementary",
+                configured_mode=config.spatial_mode,
                 enabled=True,
                 graph_pool_mode=config.graph_pool_mode,
             )

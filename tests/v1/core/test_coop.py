@@ -266,6 +266,19 @@ def test_coop_validates_rfc2_execution_and_multimodal_options(make_config):
     with pytest.raises(ValueError, match="precomputed multimodal embeddings"):
         CoopConfig((SlotSpec("a", embeds_cfg),), 8 << 30)
 
+    graph_a, graph_b = make_config(), make_config()
+    for cfg in (graph_a, graph_b):
+        cfg.model_config.enforce_eager = False
+        cfg.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    with pytest.raises(ValueError, match="graph_pool_mode='per_slot'"):
+        CoopConfig(
+            (SlotSpec("a", graph_a), SlotSpec("b", graph_b)),
+            device_soft_limit_bytes=8 << 30,
+            async_pipeline=True,
+            spatial_mode="concurrent",
+            graph_pool_mode="shared",
+        )
+
 
 @pytest.mark.parametrize(
     ("second_fraction", "error"), [(None, "remains"), (0.5, "sum")]

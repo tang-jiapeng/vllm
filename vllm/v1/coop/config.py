@@ -55,8 +55,10 @@ class CoopConfig:
     """Minimum idle time in milliseconds before reclaiming an idle slot."""
     active_shrink_headroom_blocks: int = Field(default=2, ge=0)
     """Free tail blocks kept above live blocks during active VMM shrinking."""
-    spatial_mode: Literal["off", "auto", "complementary"] = Field(default="off")
-    """Multi-stream spatial co-execution mode (`off`, `auto`, `complementary`)."""
+    spatial_mode: Literal["off", "auto", "complementary", "concurrent"] = Field(
+        default="off"
+    )
+    """Multi-stream spatial mode (`off`, `auto`, `complementary`, `concurrent`)."""
     spatial_min_speedup_ratio: float = Field(default=1.02, gt=0, allow_inf_nan=False)
     """Minimum probe speedup ratio required for `spatial_mode='auto'` to enable."""
     scheduling_policy: Literal["round_robin", "gpu_time_drr"] = Field(
@@ -77,6 +79,18 @@ class CoopConfig:
             raise ValueError("shared_vmm requires elastic_backend='auto' or 'vmm'")
         if self.spatial_mode != "off" and not self.async_pipeline:
             raise ValueError("spatial_mode requires async_pipeline=True")
+        if self.spatial_mode == "concurrent" and self.graph_pool_mode != "per_slot":
+            has_graphs = sum(
+                1
+                for slot in self.slots
+                if slot.vllm_config.compilation_config.cudagraph_mode
+                != CUDAGraphMode.NONE
+            )
+            if has_graphs > 1:
+                raise ValueError(
+                    "spatial_mode='concurrent' with multiple Graph slots requires "
+                    "graph_pool_mode='per_slot'"
+                )
 
         fractions = [
             slot.static_cache_fraction
