@@ -254,7 +254,7 @@ class CoopMultiModelWorker:
             runner = slot.model_runner
             with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
                 layouts[model_id] = prepare_slot_cache_layout(
-                    slot.spec, runner, prefer_block_compact=use_vmm
+                    slot.spec, runner, prefer_block_compact=False
                 )
                 torch.accelerator.reset_peak_memory_stats(self.device)
                 runner.profile_run()
@@ -304,19 +304,52 @@ class CoopMultiModelWorker:
                     granule = granule_size(torch.accelerator.current_device_index())
                     for model_id, slot in self.slots.items():
                         with use_slot_context(slot.spec, slot.lane_id):
-                            (
-                                slot.kv_cache_config,
-                                slot.scheduler_kv_cache_config,
-                                initial_blocks[model_id],
-                                slot.memory.min_committed_blocks,
-                            ) = plan_extensible_cache(
-                                slot.spec,
-                                *layouts[model_id],
-                                capacity_bytes=self.ledger.cache_budget,
-                                initial_bytes=budgets[model_id],
-                                device=self.device,
-                                granule=granule,
-                            )
+                            try:
+                                (
+                                    slot.kv_cache_config,
+                                    slot.scheduler_kv_cache_config,
+                                    initial_blocks[model_id],
+                                    slot.memory.min_committed_blocks,
+                                ) = plan_extensible_cache(
+                                    slot.spec,
+                                    *layouts[model_id],
+                                    capacity_bytes=self.ledger.cache_budget,
+                                    initial_bytes=budgets[model_id],
+                                    device=self.device,
+                                    granule=granule,
+                                )
+                            except ValueError as layout_error:
+                                cur_layout = slot.spec.vllm_config.cache_config.get_resolved_kv_cache_layout()  # noqa: E501
+                                if (
+                                    cur_layout.is_block_compact
+                                    or envs.VLLM_KV_CACHE_LAYOUT is not None
+                                ):
+                                    raise
+                                logger.info(
+                                    "Coop slot %r falling back from %s to "
+                                    "block-compact VMM layout: %s",
+                                    model_id,
+                                    cur_layout.name,
+                                    layout_error,
+                                )
+                                layouts[model_id] = prepare_slot_cache_layout(
+                                    slot.spec,
+                                    slot.model_runner,
+                                    prefer_block_compact=True,
+                                )
+                                (
+                                    slot.kv_cache_config,
+                                    slot.scheduler_kv_cache_config,
+                                    initial_blocks[model_id],
+                                    slot.memory.min_committed_blocks,
+                                ) = plan_extensible_cache(
+                                    slot.spec,
+                                    *layouts[model_id],
+                                    capacity_bytes=self.ledger.cache_budget,
+                                    initial_bytes=budgets[model_id],
+                                    device=self.device,
+                                    granule=granule,
+                                )
                 except ValueError as error:
                     if config.elastic_backend == "vmm":
                         raise ValueError(
