@@ -85,6 +85,10 @@ class CoopConfig:
     """Initial VMM KV commit policy (`eager` fills split budget; `working_set` commits on demand)."""
     vmm_chunk_bytes: int | None = Field(default=None, gt=0)
     """Optional coarse physical VMM allocation chunk size in bytes (e.g. 16 MiB)."""
+    max_concurrent_slots: int | None = Field(default=None, gt=0)
+    """Maximum number of slots concurrently in flight (defaults to min(N, 2))."""
+    max_concurrent_prefills: int | None = Field(default=None, gt=0)
+    """Optional cap on simultaneously in-flight prefill slots for phase-aware co-scheduling."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:

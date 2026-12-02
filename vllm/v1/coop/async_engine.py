@@ -234,6 +234,24 @@ class AsyncCoopEngine:
             getattr(model_config, "supports_multimodal_inputs", False)
             or has_structured_content
         )
+        # Prefer native async chat rendering (matches OpenAIServingChat) so
+        # base64/media decoding runs asynchronously without blocking the loop.
+        if is_mm and hasattr(renderer, "render_chat_async"):
+            from vllm.renderers.params import ChatParams
+
+            try:
+                _, (eng_input,) = await renderer.render_chat_async(
+                    [messages],
+                    ChatParams(
+                        chat_template_kwargs={
+                            "add_generation_prompt": add_generation_prompt
+                        }
+                    ),
+                )
+                return eng_input
+            finally:
+                self._release_render()
+
         # Reuse native per-renderer executors so MM cache mutations remain
         # serialized on `_mm_executor` and thread lifetime is bound strictly.
         executor = getattr(renderer, "_mm_executor" if is_mm else "_executor", None)

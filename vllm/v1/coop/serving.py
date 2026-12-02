@@ -20,6 +20,11 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+try:
+    import orjson
+except ImportError:
+    orjson = None  # type: ignore[assignment]
+
 from vllm import envs
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
@@ -27,6 +32,12 @@ from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.coop.async_engine import AsyncCoopEngine, CoopQueueFullError
 from vllm.v1.coop.config import CoopConfig, SlotSpec
+
+
+def _sse_data(payload: dict[str, Any]) -> bytes:
+    if orjson is not None:
+        return b"data: " + orjson.dumps(payload) + b"\n\n"
+    return f"data: {json.dumps(payload)}\n\n".encode()
 
 
 def _openai_error(
@@ -217,6 +228,8 @@ def load_coop_config(path: str | Path) -> CoopConfig:
 
     peer_chunk = raw.get("peer_aware_chunk_tokens")
     vmm_chunk = raw.get("vmm_chunk_bytes")
+    max_conc_slots = raw.get("max_concurrent_slots")
+    max_conc_prefills = raw.get("max_concurrent_prefills")
     return CoopConfig(
         slots=tuple(slots),
         device_soft_limit_bytes=int(soft_limit),
@@ -238,6 +251,12 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         enable_step_telemetry=bool(raw.get("enable_step_telemetry", False)),
         initial_kv_mode=raw.get("initial_kv_mode", "working_set"),
         vmm_chunk_bytes=int(vmm_chunk) if vmm_chunk is not None else (16 << 20),
+        max_concurrent_slots=(
+            int(max_conc_slots) if max_conc_slots is not None else None
+        ),
+        max_concurrent_prefills=(
+            int(max_conc_prefills) if max_conc_prefills is not None else None
+        ),
     )
 
 
@@ -449,7 +468,7 @@ def build_coop_app(
 
         if req.stream:
 
-            async def event_stream() -> AsyncIterator[str]:
+            async def event_stream() -> AsyncIterator[bytes]:
                 prompt_tokens = 0
                 completion_tokens = 0
                 completed = False
@@ -476,7 +495,7 @@ def build_coop_app(
                                 }
                             ],
                         }
-                        yield f"data: {json.dumps(payload)}\n\n"
+                        yield _sse_data(payload)
                     if completed:
                         _record_usage(req.model, prompt_tokens, completion_tokens)
                 except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
@@ -490,8 +509,8 @@ def build_coop_app(
                             ),
                         }
                     }
-                    yield f"data: {json.dumps(err_body)}\n\n"
-                yield "data: [DONE]\n\n"
+                    yield _sse_data(err_body)
+                yield b"data: [DONE]\n\n"
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -548,7 +567,7 @@ def build_coop_app(
 
         if req.stream:
 
-            async def event_stream() -> AsyncIterator[str]:
+            async def event_stream() -> AsyncIterator[bytes]:
                 first = True
                 prompt_tokens = 0
                 completion_tokens = 0
@@ -580,7 +599,7 @@ def build_coop_app(
                                 }
                             ],
                         }
-                        yield f"data: {json.dumps(payload)}\n\n"
+                        yield _sse_data(payload)
                     if completed:
                         _record_usage(req.model, prompt_tokens, completion_tokens)
                 except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
@@ -594,8 +613,8 @@ def build_coop_app(
                             ),
                         }
                     }
-                    yield f"data: {json.dumps(err_body)}\n\n"
-                yield "data: [DONE]\n\n"
+                    yield _sse_data(err_body)
+                yield b"data: [DONE]\n\n"
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -642,6 +661,7 @@ def serve_coop_config(
     *,
     host: str = "127.0.0.1",
     port: int = 8000,
+    use_ipc: bool = False,
     api_keys: Sequence[str] | None = None,
     ssl_keyfile: str | None = None,
     ssl_certfile: str | None = None,
@@ -653,7 +673,13 @@ def serve_coop_config(
     import uvicorn
 
     config = load_coop_config(config_path)
-    engine = AsyncCoopEngine(config)
+    engine: Any
+    if use_ipc:
+        from vllm.v1.coop.ipc_engine import IPCAsyncCoopEngine
+
+        engine = IPCAsyncCoopEngine(config_path, config)
+    else:
+        engine = AsyncCoopEngine(config)
     app = build_coop_app(engine, manage_lifecycle=True, api_keys=api_keys)
     uvicorn_kwargs: dict[str, Any] = {}
     if ssl_keyfile is not None:

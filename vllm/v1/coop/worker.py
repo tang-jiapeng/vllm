@@ -281,9 +281,10 @@ class CoopMultiModelWorker:
             slot_peaks.append(
                 stats["allocated_bytes.all.peak"] - stats["allocated_bytes.all.current"]
             )
-        # Spatial co-execution can overlap up to two slots' transient peaks.
+        # Spatial co-execution can overlap up to K slots' transient peaks.
         if config.spatial_mode != "off" and len(slot_peaks) >= 2:
-            transient_peak = sum(sorted(slot_peaks, reverse=True)[:2])
+            max_k = min(len(slot_peaks), config.max_concurrent_slots or 2)
+            transient_peak = sum(sorted(slot_peaks, reverse=True)[:max_k])
         else:
             transient_peak = max(slot_peaks, default=0)
 

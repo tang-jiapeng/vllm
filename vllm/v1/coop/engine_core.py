@@ -278,11 +278,15 @@ class CoopEngineCore:
         )
         self._last_maintain_monotonic = 0.0
         self._maintain_dirty = True
-        # Match startup memory ledger's top-2 transient activation peak budget:
-        # at most 2 independent GPU slots execute concurrently at once.
+        # Match startup memory ledger's top-K transient activation peak budget:
+        # at most K independent GPU slots execute concurrently at once.
+        max_k = config.max_concurrent_slots or 2
         self._pipeline_depth = (
-            2 if config.async_pipeline and len(self._slot_order) > 1 else 1
+            min(len(self._slot_order), max_k)
+            if config.async_pipeline and len(self._slot_order) > 1
+            else 1
         )
+        self._max_concurrent_prefills = config.max_concurrent_prefills
         self._slot_max_depth: dict[str, int] = {
             slot.model_id: (
                 2 if slot.vllm_config.scheduler_config.async_scheduling else 1
@@ -711,6 +715,11 @@ class CoopEngineCore:
         ordered: list[EngineModelSlot] = []
         n = len(self._slot_order)
         active_slots = len(self._in_flight_models)
+        in_flight_prefills = (
+            len({p.model_id for p in self._all_in_flight() if p.is_prefill})
+            if self._max_concurrent_prefills is not None
+            else 0
+        )
         for offset in range(n):
             model_id = self._slot_order[(self._next_slot_index + offset) % n]
             if stalled and model_id in stalled:
@@ -721,8 +730,18 @@ class CoopEngineCore:
             if not q and active_slots >= self._pipeline_depth:
                 continue
             slot = self.slots[model_id]
-            if slot.scheduler.has_requests() and slot.scheduler.should_schedule():
-                ordered.append(slot)
+            if not (slot.scheduler.has_requests() and slot.scheduler.should_schedule()):
+                continue
+            # Phase-aware prefill gate: avoid colliding two heavy prefills/ViTs
+            # while still letting decode slots overlap freely.
+            if (
+                self._max_concurrent_prefills is not None
+                and not q
+                and in_flight_prefills >= self._max_concurrent_prefills
+                and _slot_next_is_prefill(slot)
+            ):
+                continue
+            ordered.append(slot)
         return ordered
 
     def _pick_complementary(

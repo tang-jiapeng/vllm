@@ -570,7 +570,19 @@ def test_slot_completion_waiter_wakes_out_of_order_and_closes_cleanly():
 def test_coop_accepts_async_scheduling(make_config):
     cfg = make_config()
     cfg.scheduler_config.async_scheduling = True
-    coop = CoopConfig((SlotSpec("a", cfg),), 8 << 30)
+    coop = CoopConfig(
+        (SlotSpec("a", cfg),),
+        8 << 30,
+        max_concurrent_slots=3,
+        max_concurrent_prefills=1,
+        initial_kv_mode="working_set",
+        vmm_chunk_bytes=16 << 20,
+    )
     assert coop.slots[0].vllm_config.scheduler_config.async_scheduling is True
+    assert coop.max_concurrent_slots == 3
+    assert coop.max_concurrent_prefills == 1
+    assert coop.initial_kv_mode == "working_set"
+    assert coop.vmm_chunk_bytes == 16 << 20
+
 
 
