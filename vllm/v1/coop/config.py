@@ -81,6 +81,10 @@ class CoopConfig:
     """Idle time in milliseconds after KV reclaim before offloading slot weights."""
     enable_step_telemetry: bool = Field(default=False)
     """Record per-step GPU timing events and Graph stats (auto-enabled for DRR)."""
+    initial_kv_mode: Literal["eager", "working_set"] = Field(default="eager")
+    """Initial VMM KV commit policy (`eager` fills split budget; `working_set` commits on demand)."""
+    vmm_chunk_bytes: int | None = Field(default=None, gt=0)
+    """Optional coarse physical VMM allocation chunk size in bytes (e.g. 16 MiB)."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:

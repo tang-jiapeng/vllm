@@ -216,6 +216,7 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         )
 
     peer_chunk = raw.get("peer_aware_chunk_tokens")
+    vmm_chunk = raw.get("vmm_chunk_bytes")
     return CoopConfig(
         slots=tuple(slots),
         device_soft_limit_bytes=int(soft_limit),
@@ -235,6 +236,8 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         weight_elasticity=raw.get("weight_elasticity", "resident"),
         offload_weights_after_ms=float(raw.get("offload_weights_after_ms", 0.0)),
         enable_step_telemetry=bool(raw.get("enable_step_telemetry", False)),
+        initial_kv_mode=raw.get("initial_kv_mode", "working_set"),
+        vmm_chunk_bytes=int(vmm_chunk) if vmm_chunk is not None else (16 << 20),
     )
 
 

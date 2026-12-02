@@ -271,6 +271,7 @@ class CoopMultiModelWorker:
                 _, _, stats = self._log_memory(f"profile {model_id!r}")
                 if (
                     elastic
+                    and not use_vmm
                     and slot.spec.vllm_config.compilation_config.cudagraph_mode
                     != CUDAGraphMode.NONE
                 ):
@@ -300,6 +301,7 @@ class CoopMultiModelWorker:
             stats["reserved_bytes.all.current"],
         )
         initial_blocks: dict[str, int] = {}
+        slot_vmm_granules: dict[str, int] = {}
         if elastic:
             self.ledger = GlobalMemoryLedger(
                 sample,
@@ -311,36 +313,58 @@ class CoopMultiModelWorker:
             budgets = split_slot_cache_budget(config, self.ledger.cache_budget)
             if use_vmm:
                 try:
-                    granule = granule_size(torch.accelerator.current_device_index())
+                    base_granule = granule_size(torch.accelerator.current_device_index())
+                    desired_granule = (
+                        round_up(
+                            max(base_granule, config.vmm_chunk_bytes), base_granule
+                        )
+                        if config.vmm_chunk_bytes is not None
+                        else base_granule
+                    )
                     for model_id, slot in self.slots.items():
                         with use_slot_context(slot.spec, slot.lane_id):
-                            try:
-                                (
-                                    slot.kv_cache_config,
-                                    slot.scheduler_kv_cache_config,
-                                    initial_blocks[model_id],
-                                    slot.memory.min_committed_blocks,
-                                ) = plan_extensible_cache(
-                                    slot.spec,
-                                    *layouts[model_id],
-                                    capacity_bytes=self.ledger.cache_budget,
-                                    initial_bytes=budgets[model_id],
-                                    device=self.device,
-                                    granule=granule,
-                                )
-                            except ValueError as layout_error:
+                            planned = False
+                            last_error: ValueError | None = None
+                            candidates = (
+                                [desired_granule, base_granule]
+                                if desired_granule != base_granule
+                                else [base_granule]
+                            )
+                            for cand_granule in candidates:
+                                try:
+                                    (
+                                        slot.kv_cache_config,
+                                        slot.scheduler_kv_cache_config,
+                                        initial_blocks[model_id],
+                                        slot.memory.min_committed_blocks,
+                                    ) = plan_extensible_cache(
+                                        slot.spec,
+                                        *layouts[model_id],
+                                        capacity_bytes=self.ledger.cache_budget,
+                                        initial_bytes=budgets[model_id],
+                                        device=self.device,
+                                        granule=cand_granule,
+                                        initial_kv_mode=config.initial_kv_mode,
+                                    )
+                                    slot_vmm_granules[model_id] = cand_granule
+                                    planned = True
+                                    break
+                                except ValueError as err:
+                                    last_error = err
+                            if not planned:
                                 cur_layout = slot.spec.vllm_config.cache_config.get_resolved_kv_cache_layout()  # noqa: E501
                                 if (
                                     cur_layout.is_block_compact
                                     or envs.VLLM_KV_CACHE_LAYOUT is not None
                                 ):
-                                    raise
+                                    assert last_error is not None
+                                    raise last_error
                                 logger.info(
                                     "Coop slot %r falling back from %s to "
                                     "block-compact VMM layout: %s",
                                     model_id,
                                     cur_layout.name,
-                                    layout_error,
+                                    last_error,
                                 )
                                 layouts[model_id] = prepare_slot_cache_layout(
                                     slot.spec,
@@ -358,8 +382,10 @@ class CoopMultiModelWorker:
                                     capacity_bytes=self.ledger.cache_budget,
                                     initial_bytes=budgets[model_id],
                                     device=self.device,
-                                    granule=granule,
+                                    granule=base_granule,
+                                    initial_kv_mode=config.initial_kv_mode,
                                 )
+                                slot_vmm_granules[model_id] = base_granule
                 except ValueError as error:
                     if config.elastic_backend == "vmm":
                         raise ValueError(
@@ -367,6 +393,7 @@ class CoopMultiModelWorker:
                         ) from error
                     logger.info("Coop using rebuild cache backend: %s", error)
                     initial_blocks.clear()
+                    slot_vmm_granules.clear()
         else:
             budgets = get_slot_cache_budgets(
                 config,
@@ -383,8 +410,9 @@ class CoopMultiModelWorker:
             )
 
         # Check each model's minimum capacity before allocating any of the caches.
+        vmm_active = bool(initial_blocks)
         for model_id, slot in self.slots.items():
-            if initial_blocks:
+            if vmm_active:
                 slot.memory.backend = "vmm"
                 continue
             if elastic:
@@ -397,14 +425,21 @@ class CoopMultiModelWorker:
         torch.accelerator.reset_peak_memory_stats(self.device)
         for model_id, slot in self.slots.items():
             with use_slot_context(slot.spec, slot.lane_id):
+                # Under VMM, commit only min_committed_blocks before warmup and
+                # single-pass Graph capture; expand to final working-set/budget
+                # right after Graph capture when exact Graph memory is known.
+                pre_capture_blocks = (
+                    slot.memory.min_committed_blocks if vmm_active else None
+                )
                 self._allocate_slot_cache(
                     slot,
                     budgets[model_id],
-                    committed_blocks=initial_blocks.get(model_id),
+                    committed_blocks=pre_capture_blocks,
+                    vmm_chunk_bytes=slot_vmm_granules.get(model_id),
                 )
-            if self.ledger is not None:
+            if not vmm_active and self.ledger is not None:
                 self.ledger.reserve_slot(model_id, slot.memory.physical_cache_bytes)
-            slot.memory.initial_cache_bytes = slot.memory.physical_cache_bytes
+                slot.memory.initial_cache_bytes = slot.memory.physical_cache_bytes
         if elastic:
             self._cache_layouts = layouts
         self._check_memory_limit("after KV allocation", limit)
@@ -428,6 +463,59 @@ class CoopMultiModelWorker:
             self._cleanup.callback(self._release_slot_graphs, graph_slots)
         for slot in graph_slots:
             self._capture_slot_graphs(slot, limit)
+
+        if vmm_active:
+            torch.accelerator.empty_cache()
+            post_free, post_total, post_stats = self._log_memory(
+                "after Graph capture (pre-VMM commit)"
+            )
+            post_sample = DeviceMemory(
+                post_free,
+                post_total,
+                post_stats["allocated_bytes.all.current"],
+                post_stats["reserved_bytes.all.current"],
+            )
+            pre_vmm_bytes = sum(
+                s.memory.physical_cache_bytes for s in self.slots.values()
+            )
+            self.ledger = GlobalMemoryLedger(
+                post_sample,
+                device_soft_limit_bytes=config.device_soft_limit_bytes,
+                non_cache_resident_bytes=max(0, post_sample.used_bytes - pre_vmm_bytes),
+                transient_peak_bytes=transient_peak,
+                safety_margin_bytes=config.safety_margin_bytes,
+            )
+            final_budgets = split_slot_cache_budget(config, self.ledger.cache_budget)
+            for model_id, slot in self.slots.items():
+                cache = slot.model_runner.extensible_kv_cache
+                assert cache is not None
+                max_blocks = cache.blocks_within(final_budgets[model_id])
+                target_blocks = (
+                    min(max_blocks, initial_blocks[model_id])
+                    if config.initial_kv_mode == "working_set"
+                    else max_blocks
+                )
+                target_blocks = max(target_blocks, cache.num_committed_blocks)
+                if target_blocks > cache.num_committed_blocks:
+                    with use_slot_context(slot.spec, slot.lane_id):
+                        commit_vmm_growth(cache, target_blocks)
+                        cache.warmup_committable_blocks = target_blocks
+                        slot.memory.physical_cache_bytes = cache.physical_bytes
+                self.ledger.reserve_slot(model_id, slot.memory.physical_cache_bytes)
+                slot.memory.initial_cache_bytes = slot.memory.physical_cache_bytes
+                logger.info(
+                    "Coop slot %r VMM final commit (%s, chunk=%d MiB): "
+                    "committed=%d/%d blocks (%.2f GiB physical, budget=%.2f GiB)",
+                    model_id,
+                    config.initial_kv_mode,
+                    cache.buffer.granularity >> 20,
+                    cache.num_committed_blocks,
+                    cache.capacity_blocks,
+                    slot.memory.physical_cache_bytes / (1 << 30),
+                    final_budgets[model_id] / (1 << 30),
+                )
+            self._check_memory_limit("after final VMM commit", limit)
+
         self._configure_spatial(config)
 
     def _configure_spatial(self, config: CoopConfig) -> None:
@@ -881,7 +969,12 @@ class CoopMultiModelWorker:
         torch.accelerator.empty_cache()
 
     def _allocate_slot_cache(
-        self, slot: WorkerModelSlot, budget: int, *, committed_blocks: int | None = None
+        self,
+        slot: WorkerModelSlot,
+        budget: int,
+        *,
+        committed_blocks: int | None = None,
+        vmm_chunk_bytes: int | None = None,
     ) -> None:
         runner = slot.model_runner
         cache = slot.kv_cache_config
@@ -891,6 +984,7 @@ class CoopMultiModelWorker:
             extensible=committed_blocks is not None,
             shrinkable=committed_blocks is not None,
             graph_pool=slot.graph_pool,
+            vmm_chunk_bytes=vmm_chunk_bytes,
         )
         if cache.needs_kv_cache_zeroing:
             runner._init_kv_zero_meta()

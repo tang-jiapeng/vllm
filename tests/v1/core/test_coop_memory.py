@@ -137,3 +137,37 @@ def test_align_capacity_for_non_compact_lhbnc(monkeypatch):
     with pytest.raises(ValueError, match="heterogeneous block strides"):
         _align_capacity_for_non_compact(spec, {}, [], het, het, granule)
 
+
+def test_coarse_granularity_extensible_tensor_and_working_set():
+    import torch
+
+    from vllm.utils.extensible_tensor import ExtensibleTensor, granule_size
+
+    if not torch.cuda.is_available():
+        pytest.skip("Requires GPU for VMM test")
+    dev = torch.device("cuda:0")
+    base_g = granule_size(0)
+    coarse_g = max(base_g, 16 << 20)
+    buf = ExtensibleTensor(
+        coarse_g * 4,
+        device=dev,
+        num_segments=2,
+        shrinkable=True,
+        min_granularity=coarse_g,
+    )
+    try:
+        assert buf.granularity == coarse_g
+        buf.resize_segments_([coarse_g, coarse_g], zero_new=True)
+        assert buf.physical_bytes == 2 * coarse_g
+        # Only 2 driver allocations instead of 16x 2 MiB granules!
+        assert len(buf._buffer._handles) == 2
+        buf.resize_segments_([2 * coarse_g, 2 * coarse_g], zero_new=True)
+        assert buf.physical_bytes == 4 * coarse_g
+        assert len(buf._buffer._handles) == 4
+        freed = buf.shrink_segments_([coarse_g, coarse_g])
+        assert freed == 2 * coarse_g
+        assert buf.physical_bytes == 2 * coarse_g
+    finally:
+        buf.free()
+
+

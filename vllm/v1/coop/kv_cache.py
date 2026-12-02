@@ -284,6 +284,23 @@ def _align_capacity_for_non_compact(
     return worker_cache, scheduler_cache
 
 
+def compute_working_set_blocks(
+    spec: "SlotSpec",
+    groups: list[KVCacheGroup],
+    cache: ExtensibleKVCache,
+    required_blocks: int,
+    initial_bytes: int,
+) -> int:
+    """Compute a lean initial working-set block count for on-demand VMM commit."""
+    cfg = spec.vllm_config
+    max_seqs = max(cfg.scheduler_config.max_num_seqs, 1)
+    per_req_blocks = sum(group.max_allocated_blocks_per_request(cfg) for group in groups)
+    target = max(required_blocks * 2, 1 + 2 * max_seqs * max(per_req_blocks, 1))
+    cap_bytes = min(initial_bytes, 4 << 30)
+    capped_blocks = cache.blocks_within(cap_bytes)
+    return max(required_blocks, min(target, capped_blocks))
+
+
 def plan_extensible_cache(
     spec: "SlotSpec",
     layers: dict[str, KVCacheLayerConfig],
@@ -293,6 +310,7 @@ def plan_extensible_cache(
     initial_bytes: int,
     device: torch.device,
     granule: int,
+    initial_kv_mode: str = "eager",
 ) -> tuple[KVCacheConfig, KVCacheConfig, int, int]:
     worker_cache, scheduler_cache = plan_slot_kv_cache(
         spec, layers, groups, capacity_bytes
@@ -307,23 +325,39 @@ def plan_extensible_cache(
         worker_cache, scheduler_cache = _align_capacity_for_non_compact(
             spec, layers, groups, worker_cache, scheduler_cache, granule
         )
-    cache = ExtensibleKVCache(worker_cache, device, layout, shrinkable=True)
+    cache = ExtensibleKVCache(
+        worker_cache,
+        device,
+        layout,
+        shrinkable=True,
+        min_granularity=granule,
+    )
     try:
         if any(offset % granule != 0 for offset in cache.segment_offsets):
             raise ValueError(
                 f"Coop slot {spec.model_id!r} VMM segments are not aligned to "
                 f"granule={granule} under layout {layout.name}"
             )
-        initial_blocks = cache.blocks_within(initial_bytes)
+        max_initial_blocks = cache.blocks_within(initial_bytes)
         required_blocks = max(
             cache.min_committed_blocks,
             1 + sum(group.max_allocated_blocks_per_request(cfg) for group in groups),
         )
-        if initial_blocks < required_blocks:
+        if max_initial_blocks < required_blocks:
             raise ValueError(
                 f"Coop slot {spec.model_id!r} needs {required_blocks} committed "
-                f"KV blocks but {initial_bytes} bytes can back only {initial_blocks}"
+                f"KV blocks but {initial_bytes} bytes can back only "
+                f"{max_initial_blocks}"
             )
+        if initial_kv_mode == "working_set":
+            initial_blocks = min(
+                max_initial_blocks,
+                compute_working_set_blocks(
+                    spec, groups, cache, required_blocks, initial_bytes
+                ),
+            )
+        else:
+            initial_blocks = max_initial_blocks
     finally:
         cache.free()
     return worker_cache, scheduler_cache, initial_blocks, required_blocks
