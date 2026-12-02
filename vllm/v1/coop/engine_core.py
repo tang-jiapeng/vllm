@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -221,6 +222,11 @@ class CoopEngineCore:
         self._scheduling_policy = config.scheduling_policy
         self._graph_pool_mode = config.graph_pool_mode
         self._peer_aware_chunk_tokens = config.peer_aware_chunk_tokens
+        self._enable_step_telemetry = (
+            config.enable_step_telemetry or config.scheduling_policy == "gpu_time_drr"
+        )
+        self._last_maintain_monotonic = 0.0
+        self._maintain_dirty = True
         # Match startup memory ledger's top-2 transient activation peak budget:
         # at most 2 independent GPU steps execute concurrently at once.
         self._pipeline_depth = (
@@ -270,6 +276,11 @@ class CoopEngineCore:
                     weight_elasticity=config.weight_elasticity,
                     offload_weights_after_ms=config.offload_weights_after_ms,
                 )
+            # Freeze resident model/framework objects to avoid Gen-2 GC STW
+            # pauses during steady-state multi-model serving (matches EngineCore).
+            gc.collect()
+            gc.freeze()
+            self._cleanup.callback(gc.unfreeze)
         except BaseException as error:
             self._fail(error)
             raise
@@ -412,6 +423,7 @@ class CoopEngineCore:
         except BaseException as error:
             self._fail(error)
             raise
+        self._maintain_dirty = True
         return handle
 
     def abort_requests(self, model_id: str, internal_ids: list[str]) -> None:
@@ -425,6 +437,7 @@ class CoopEngineCore:
             internal_ids, RequestStatus.FINISHED_ABORTED
         ):
             self._retire(request.request_id)
+        self._maintain_dirty = True
 
     def cancel(self, handle: RequestHandle) -> bool:
         """Queue cancellation of a live admission. May be called from any thread."""
@@ -436,6 +449,8 @@ class CoopEngineCore:
             return True
 
     def _update_step_ewmas(self) -> None:
+        if not self._enable_step_telemetry:
+            return
         for item in self._worker.step_timer.poll_completed_gpu_ms():
             if item.gpu_ms is None or item.num_scheduled_tokens <= 0:
                 continue
@@ -451,6 +466,24 @@ class CoopEngineCore:
                 table[item.model_id] = (
                     _EWMA_ALPHA * item.gpu_ms + (1.0 - _EWMA_ALPHA) * prev
                 )
+
+    def _maybe_maintain(self, *, force: bool = False) -> None:
+        if self._memory_controller is None:
+            return
+        now = monotonic()
+        if (
+            not force
+            and not self._maintain_dirty
+            and (now - self._last_maintain_monotonic) < 0.05
+        ):
+            return
+        self._maintain_dirty = False
+        self._last_maintain_monotonic = now
+        self._memory_controller.maintain(
+            self.slots,
+            now,
+            in_flight_models=self._in_flight_models,
+        )
 
     def drain_telemetry(self, *, wait: bool = False) -> list[StepTelemetry]:
         """Return completed GPU step timings in submission order."""
@@ -504,12 +537,9 @@ class CoopEngineCore:
         try:
             self._update_step_ewmas()
             outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
-            if self._memory_controller is not None:
-                self._memory_controller.maintain(
-                    self.slots,
-                    monotonic(),
-                    in_flight_models=self._in_flight_models,
-                )
+            if outputs:
+                self._maintain_dirty = True
+            self._maybe_maintain(force=True)
             self._fill_pipeline()
             if not self._in_flight:
                 return CoopStepResult(None, 0, 0, outputs)
@@ -525,12 +555,9 @@ class CoopEngineCore:
         try:
             self._update_step_ewmas()
             outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
-            if self._memory_controller is not None:
-                self._memory_controller.maintain(
-                    self.slots,
-                    monotonic(),
-                    in_flight_models=self._in_flight_models,
-                )
+            if outputs:
+                self._maintain_dirty = True
+            self._maybe_maintain()
             self._fill_pipeline()
             pending = self._find_ready()
             if pending is None:
@@ -702,26 +729,28 @@ class CoopEngineCore:
         scheduler = slot.scheduler
         pipelined = bool(self._in_flight)
         with use_slot_context(slot.spec, worker_slot.lane_id):
-            schedule_start = monotonic()
+            schedule_start = monotonic() if self._enable_step_telemetry else 0.0
             scheduled = self._schedule_slot(model_id, scheduler)
-            schedule_ms = (monotonic() - schedule_start) * 1_000
             num_decode_reqs, num_prefill_tokens = _count_decode_and_prefill(
                 scheduler, scheduled
             )
             cleaned = scheduled.finished_req_ids
             if scheduled.preempted_req_ids:
                 cleaned = cleaned | scheduled.preempted_req_ids
-            telemetry = StepTelemetry(
-                step_id=self._next_step_id,
-                model_id=model_id,
-                slot_generation=slot.generation,
-                num_scheduled_tokens=scheduled.total_num_scheduled_tokens,
-                num_decode_reqs=num_decode_reqs,
-                num_prefill_tokens=num_prefill_tokens,
-                num_cleaned_requests=len(cleaned),
-                cpu_schedule_ms=schedule_ms,
-                pipelined=pipelined,
-            )
+            telemetry: StepTelemetry | None = None
+            if self._enable_step_telemetry:
+                schedule_ms = (monotonic() - schedule_start) * 1_000
+                telemetry = StepTelemetry(
+                    step_id=self._next_step_id,
+                    model_id=model_id,
+                    slot_generation=slot.generation,
+                    num_scheduled_tokens=scheduled.total_num_scheduled_tokens,
+                    num_decode_reqs=num_decode_reqs,
+                    num_prefill_tokens=num_prefill_tokens,
+                    num_cleaned_requests=len(cleaned),
+                    cpu_schedule_ms=schedule_ms,
+                    pipelined=pipelined,
+                )
             self._next_step_id += 1
             is_prefill = num_prefill_tokens > 0
             uses_graph = _step_may_replay_graph(scheduler, worker_slot, scheduled)
@@ -859,6 +888,7 @@ class CoopEngineCore:
                     assert handle is not None
                     if output.finished:
                         self._retire(output.request_id)
+                        self._maintain_dirty = True
                     outputs.append(CoopRequestOutput(handle, output))
         return CoopStepResult(
             pending.model_id,

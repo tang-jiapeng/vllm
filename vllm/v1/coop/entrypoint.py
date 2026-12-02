@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import ExitStack
-from copy import deepcopy
+from copy import copy
 from dataclasses import dataclass
 from traceback import clear_frames
 from typing import Any
@@ -17,7 +17,7 @@ from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers import renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.renderers.params import ChatParams
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.engine_core import CoopEngineCore, CoopStepResult
 from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
@@ -302,7 +302,9 @@ class CoopOfflineRunner:
             handle = entry.handle
             processor = self._slots[handle.model_id].output_processor
             internal_id = handle.internal_request_id
-            collector = processor.request_states[internal_id].queue
+            state = processor.request_states[internal_id]
+            output_kind = state.output_kind
+            collector = state.queue
             assert collector is not None
             cancelled = entry.output.finish_reason == FinishReason.ABORT
             if cancelled:
@@ -334,10 +336,28 @@ class CoopOfflineRunner:
                     ]
                     output.prompt_logprobs = None
                     output.prompt_token_id_logprobs = None
-                # Nonterminal cumulative outputs can share live token/logprob lists.
-                outputs.append(
-                    CoopOutput(handle, output if finished else deepcopy(output))
-                )
+                if finished or cancelled or output_kind == RequestOutputKind.DELTA:
+                    # DELTA outputs allocate fresh CompletionOutputs per step.
+                    outputs.append(CoopOutput(handle, output))
+                else:
+                    # Nonterminal cumulative outputs share live token/logprob lists.
+                    cloned = copy(output)
+                    cloned.outputs = [
+                        CompletionOutput(
+                            index=c.index,
+                            text=c.text,
+                            token_ids=list(c.token_ids),
+                            cumulative_logprob=c.cumulative_logprob,
+                            logprobs=list(c.logprobs)
+                            if c.logprobs is not None
+                            else None,
+                            finish_reason=c.finish_reason,
+                            stop_reason=c.stop_reason,
+                            lora_request=c.lora_request,
+                        )
+                        for c in output.outputs
+                    ]
+                    outputs.append(CoopOutput(handle, cloned))
         return outputs
 
     def close(self) -> None:

@@ -27,7 +27,7 @@ from vllm.platforms.interface import set_assigned_physical_gpu_ids
 from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_file_store_init_method
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.coop.config import CoopConfig, SlotSpec
 from vllm.v1.coop.kv_cache import (
@@ -212,10 +212,17 @@ class CoopMultiModelWorker:
                 if config.graph_pool_mode == "per_slot" and uses_graphs
                 else None
             )
+            record_graph_metrics = (
+                config.enable_step_telemetry
+                or config.scheduling_policy == "gpu_time_drr"
+            )
             with use_slot_context(spec, lane_id), stream:
                 set_random_seed(spec.vllm_config.model_config.seed)
                 runner = GPUModelRunner(spec.vllm_config, self.device)
-                if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+                if (
+                    record_graph_metrics
+                    and compilation.cudagraph_mode != CUDAGraphMode.NONE
+                ):
                     runner.observability_config = replace(
                         runner.observability_config, cudagraph_metrics=True
                     )
@@ -237,6 +244,9 @@ class CoopMultiModelWorker:
                 )
                 runner.load_model()
                 self.slots[spec.model_id] = slot
+        # Match native GPUWorker: drop Torch intra-op threads to 1 after loading
+        # weights to avoid 32-thread OpenMP spinning on every small CPU op.
+        set_torch_threads_for_runtime()
 
     def _initialize_kv_caches(self, config: CoopConfig) -> None:
         elastic = config.elastic_mode != "static"

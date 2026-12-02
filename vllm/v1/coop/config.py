@@ -79,6 +79,8 @@ class CoopConfig:
     """Idle model weight residency (`resident` or CPU-offloaded `sleep_cpu`)."""
     offload_weights_after_ms: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     """Idle time in milliseconds after KV reclaim before offloading slot weights."""
+    enable_step_telemetry: bool = Field(default=False)
+    """Record per-step GPU timing events and Graph stats (auto-enabled for DRR)."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:

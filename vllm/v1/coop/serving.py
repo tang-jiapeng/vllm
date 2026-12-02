@@ -234,6 +234,7 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         vmm_tail_compaction=bool(raw.get("vmm_tail_compaction", False)),
         weight_elasticity=raw.get("weight_elasticity", "resident"),
         offload_weights_after_ms=float(raw.get("offload_weights_after_ms", 0.0)),
+        enable_step_telemetry=bool(raw.get("enable_step_telemetry", False)),
     )
 
 

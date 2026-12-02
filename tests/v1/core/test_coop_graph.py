@@ -140,6 +140,7 @@ def test_coop_graph_and_async_pipeline_match_eager_across_three_slots(
             device_soft_limit_bytes=2 << 30,
             safety_margin_bytes=128 << 20,
             async_pipeline=async_pipeline,
+            enable_step_telemetry=True,
         )
         with CoopOfflineRunner(config) as runner:
             for model_id, prompt in prompts.items():
@@ -234,6 +235,7 @@ def test_coop_spatial_auto_and_complementary_preserve_outputs(tiny_graph_model):
             safety_margin_bytes=128 << 20,
             async_pipeline=True,
             spatial_mode=spatial_mode,  # type: ignore[arg-type]
+            enable_step_telemetry=True,
         )
         with CoopOfflineRunner(config) as runner:
             runner.add_request("a", "r1", [2, 3], params)
@@ -288,6 +290,7 @@ def test_coop_spatial_serializes_one_token_prefill_tail_graph(tiny_graph_model):
             safety_margin_bytes=128 << 20,
             async_pipeline=True,
             spatial_mode=spatial_mode,  # type: ignore[arg-type]
+            enable_step_telemetry=True,
         )
 
     def run(spatial_mode: str):
