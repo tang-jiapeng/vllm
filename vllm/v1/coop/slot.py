@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -20,19 +21,25 @@ CacheBackend = Literal["static", "vmm", "rebuild"]
 
 
 class SlotState(Enum):
-    """Memory residency lifecycle for a model slot's KV cache."""
+    """Memory residency lifecycle for a model slot's KV cache and weights."""
 
     SERVING = auto()
     DRAINING = auto()
     IDLE_RECLAIMED = auto()
+    WEIGHTS_OFFLOADED = auto()
     REHYDRATING = auto()
 
 
 _VALID_TRANSITIONS: dict[SlotState, frozenset[SlotState]] = {
     SlotState.SERVING: frozenset({SlotState.DRAINING}),
     SlotState.DRAINING: frozenset({SlotState.IDLE_RECLAIMED, SlotState.SERVING}),
-    SlotState.IDLE_RECLAIMED: frozenset({SlotState.REHYDRATING}),
-    SlotState.REHYDRATING: frozenset({SlotState.SERVING, SlotState.IDLE_RECLAIMED}),
+    SlotState.IDLE_RECLAIMED: frozenset(
+        {SlotState.REHYDRATING, SlotState.WEIGHTS_OFFLOADED}
+    ),
+    SlotState.WEIGHTS_OFFLOADED: frozenset({SlotState.REHYDRATING}),
+    SlotState.REHYDRATING: frozenset(
+        {SlotState.SERVING, SlotState.IDLE_RECLAIMED, SlotState.WEIGHTS_OFFLOADED}
+    ),
 }
 
 
@@ -47,6 +54,9 @@ class SlotMemory:
     reserved_cache_bytes: int = 0
     min_committed_blocks: int = 0
     idle_since_monotonic: float | None = None
+    offloaded_weight_bytes: int = 0
+    needs_graph_recapture: bool = False
+    last_rebalance_monotonic: float = 0.0
 
     def transition(self, target: SlotState) -> None:
         if target not in _VALID_TRANSITIONS[self.state]:
@@ -68,6 +78,7 @@ class WorkerModelSlot:
     kv_cache_config: "KVCacheConfig | None" = None
     scheduler_kv_cache_config: "KVCacheConfig | None" = None
     graph_captured: bool = False
+    has_piecewise_graphs: bool = False
     graph_capture_seconds: float = 0.0
     graph_capture_bytes: int = 0
     captured_decode_max_reqs: int = 0
@@ -84,6 +95,7 @@ class EngineModelSlot:
     generation: int = 0
     committed_block_gate: "CommittedBlockGate | None" = None
     structured_output_manager: "StructuredOutputManager | None" = None
+    block_hasher: Callable[[Any], list[Any]] | None = None
 
 
 @dataclass(frozen=True)

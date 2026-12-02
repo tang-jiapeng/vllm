@@ -273,6 +273,15 @@ class CoopOfflineRunner:
             self._close_after_error(error)
             raise
 
+    def maintain_idle(self) -> None:
+        """Advance idle elastic maintenance timers when no requests are active."""
+        self._engine.check_running()
+        try:
+            self._engine.maintain_idle()
+        except BaseException as error:
+            self._close_after_error(error)
+            raise
+
     def run_until_complete(self) -> list[CoopOutput]:
         """Drain admitted work and return its terminal outputs."""
         self._engine.check_running()

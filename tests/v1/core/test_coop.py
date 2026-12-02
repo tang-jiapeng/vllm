@@ -157,8 +157,8 @@ def test_coop_rejects_different_gpu_selections(make_config):
         (
             "compilation_config",
             "mode",
-            CompilationMode.VLLM_COMPILE,
-            "does not support torch.compile",
+            CompilationMode.STOCK_TORCH_COMPILE,
+            "CompilationMode.NONE or VLLM_COMPILE",
         ),
         (
             "compilation_config",
@@ -168,7 +168,7 @@ def test_coop_rejects_different_gpu_selections(make_config):
         ),
         ("model_config", "original_max_model_len", -1, "fixed positive max_model_len"),
         ("scheduler_config", "async_scheduling", True, "native synchronous scheduler"),
-        ("cache_config", "enable_prefix_caching", True, "prefix caching disabled"),
+        ("cache_config", "enable_extensible_kv_cache", True, "VMM KV caches"),
         (
             "cache_config",
             "kv_cache_memory_bytes",
@@ -205,8 +205,20 @@ def test_coop_accepts_per_slot_decode_graph_and_async_pipeline(make_config):
     bad_cfg = make_config()
     bad_cfg.model_config.enforce_eager = False
     bad_cfg.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
-    with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
+    with pytest.raises(ValueError, match="VLLM_COMPILE"):
         CoopConfig((SlotSpec("a", bad_cfg),), 8 << 30)
+
+    compile_cfg = make_config()
+    compile_cfg.model_config.enforce_eager = False
+    compile_cfg.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    compile_cfg.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    ok_compile = CoopConfig(
+        (SlotSpec("a", compile_cfg), SlotSpec("b", eager_cfg)),
+        device_soft_limit_bytes=8 << 30,
+        async_pipeline=True,
+        graph_pool_mode="per_slot",
+    )
+    assert ok_compile.graph_pool_mode == "per_slot"
 
     with pytest.raises(ValueError, match="shared_vmm"):
         CoopConfig(
@@ -278,6 +290,50 @@ def test_coop_validates_rfc2_execution_and_multimodal_options(make_config):
             spatial_mode="concurrent",
             graph_pool_mode="shared",
         )
+
+
+@pytest.mark.cpu_test
+def test_coop_validates_pr2_prefix_compaction_and_weight_elasticity(make_config):
+    cfg_a, cfg_b = make_config(), make_config()
+    cfg_a.cache_config.enable_prefix_caching = True
+    cfg_b.cache_config.enable_prefix_caching = True
+
+    ok = CoopConfig(
+        (
+            SlotSpec("a", cfg_a, min_kv_fraction=0.3),
+            SlotSpec("b", cfg_b, min_kv_fraction=0.3),
+        ),
+        device_soft_limit_bytes=8 << 30,
+        elastic_mode="shared_vmm",
+        vmm_rebalance_cooldown_ms=50.0,
+        vmm_tail_compaction=True,
+        weight_elasticity="sleep_cpu",
+        offload_weights_after_ms=100.0,
+    )
+    assert ok.vmm_tail_compaction is True
+    assert ok.weight_elasticity == "sleep_cpu"
+
+    with pytest.raises(ValueError, match="min_kv_fraction"):
+        CoopConfig(
+            (
+                SlotSpec("a", cfg_a, min_kv_fraction=0.6),
+                SlotSpec("b", cfg_b, min_kv_fraction=0.5),
+            ),
+            device_soft_limit_bytes=8 << 30,
+        )
+
+    with pytest.raises(ValueError, match="weight_elasticity"):
+        CoopConfig(
+            (SlotSpec("a", cfg_a),),
+            device_soft_limit_bytes=8 << 30,
+            elastic_mode="static",
+            weight_elasticity="sleep_cpu",
+        )
+
+    cfg_b.cache_config.prefix_caching_hash_algo = "xxhash"
+    cfg_a.cache_config.prefix_caching_hash_algo = "sha256"
+    with pytest.raises(ValueError, match="prefix_caching_hash_algo"):
+        CoopConfig((SlotSpec("a", cfg_a), SlotSpec("b", cfg_b)), 8 << 30)
 
 
 @pytest.mark.parametrize(

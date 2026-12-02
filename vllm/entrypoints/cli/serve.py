@@ -57,6 +57,50 @@ class ServeSubcommand(CLISubcommand):
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
 
+        if getattr(args, "coop_config", None):
+            from vllm.v1.coop.serving import serve_coop_config
+
+            unsupported = [
+                flag
+                for flag, active in (
+                    ("--headless", getattr(args, "headless", False)),
+                    ("--grpc", getattr(args, "grpc", False)),
+                    (
+                        "--enable-ssl-refresh",
+                        getattr(args, "enable_ssl_refresh", False),
+                    ),
+                    (
+                        "--tensor-parallel-size > 1",
+                        getattr(args, "tensor_parallel_size", 1) > 1,
+                    ),
+                    (
+                        "--pipeline-parallel-size > 1",
+                        getattr(args, "pipeline_parallel_size", 1) > 1,
+                    ),
+                    (
+                        "--data-parallel-size > 1",
+                        getattr(args, "data_parallel_size", 1) > 1,
+                    ),
+                )
+                if active
+            ]
+            if unsupported:
+                raise ValueError(
+                    f"--coop-config does not support {', '.join(unsupported)}"
+                )
+            serve_coop_config(
+                args.coop_config,
+                host=args.host or "0.0.0.0",
+                port=args.port,
+                api_keys=getattr(args, "api_key", None),
+                ssl_keyfile=getattr(args, "ssl_keyfile", None),
+                ssl_certfile=getattr(args, "ssl_certfile", None),
+                ssl_ca_certs=getattr(args, "ssl_ca_certs", None),
+                ssl_cert_reqs=getattr(args, "ssl_cert_reqs", 0),
+                ssl_ciphers=getattr(args, "ssl_ciphers", None),
+            )
+            return
+
         if getattr(args, "grpc", False):
             from vllm.entrypoints.launchers.grpc_server import serve_grpc
 
@@ -171,6 +215,15 @@ class ServeSubcommand(CLISubcommand):
         )
 
         serve_parser = make_arg_parser(serve_parser)
+        serve_parser.add_argument(
+            "--coop-config",
+            type=str,
+            default=None,
+            help=(
+                "Path to a YAML or JSON Coop multi-model configuration file. "
+                "When set, serves all configured co-resident models in one process."
+            ),
+        )
         serve_parser.epilog = VLLM_SUBCMD_PARSER_EPILOG.format(subcmd=self.name)
         return serve_parser
 

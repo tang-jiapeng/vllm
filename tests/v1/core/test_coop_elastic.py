@@ -302,3 +302,152 @@ def test_vmm_partial_unmap_failure_keeps_tail_pinned_and_fails_engine(
             assert runner._engine.failed is True
         finally:
             buf_a.buffer._buffer._driver = real_driver
+
+
+def test_vmm_prefix_caching_compaction_and_weight_offload_parity(
+    tiny_elastic_model,
+):
+    _skip_unless_vmm()
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    shared_prompt = [2, 3, 4, 5] * 8  # 32 tokens = 2 blocks
+
+    def make_cfg(
+        *,
+        elastic_mode: str,
+        enable_prefix: bool,
+        compaction: bool,
+        weight_elasticity: str,
+    ) -> CoopConfig:
+        slots = []
+        for mid in ("a", "b"):
+            cfg = _slot_cfg(tiny_elastic_model)
+            cfg.cache_config.enable_prefix_caching = enable_prefix
+            slots.append(
+                SlotSpec(
+                    mid,
+                    cfg,
+                    max_queued_reqs=16,
+                    static_cache_fraction=0.5,
+                )
+            )
+        return CoopConfig(
+            slots=tuple(slots),
+            device_soft_limit_bytes=2 << 30,
+            safety_margin_bytes=128 << 20,
+            elastic_mode=elastic_mode,  # type: ignore[arg-type]
+            elastic_backend="vmm" if elastic_mode != "static" else "auto",
+            active_shrink_headroom_blocks=1,
+            vmm_tail_compaction=compaction,
+            weight_elasticity=weight_elasticity,  # type: ignore[arg-type]
+            offload_weights_after_ms=10_000.0,
+        )
+
+    with CoopOfflineRunner(
+        make_cfg(
+            elastic_mode="static",
+            enable_prefix=False,
+            compaction=False,
+            weight_elasticity="resident",
+        )
+    ) as baseline:
+        baseline.add_request("a", "ref-a", shared_prompt, params)
+        baseline.add_request("b", "ref-b", shared_prompt, params)
+        ref_out = {
+            item.model_id: list(item.output.outputs[0].token_ids)
+            for item in baseline.run_until_complete()
+        }
+
+    with CoopOfflineRunner(
+        make_cfg(
+            elastic_mode="shared_vmm",
+            enable_prefix=True,
+            compaction=True,
+            weight_elasticity="sleep_cpu",
+        )
+    ) as runner:
+        controller = runner._engine._memory_controller
+        assert controller is not None
+        slot_a = runner._engine.slots["a"]
+        slot_b = runner._engine.slots["b"]
+        gate_a = slot_a.committed_block_gate
+        assert gate_a is not None
+
+        # 1. Reclaim idle "b" and offload its weights to CPU; verify ledger credit
+        # and verify shared buffers remain intact on peer slot "a".
+        avail_before_reclaim = runner.memory_ledger().available_cache_bytes
+        controller.reclaim(slot_b)
+        avail_after_reclaim = runner.memory_ledger().available_cache_bytes
+        freed_weights = controller.offload_weights(slot_b)
+        assert freed_weights > 0
+        assert (
+            runner.memory_ledger().available_cache_bytes
+            == avail_after_reclaim + freed_weights
+        )
+        assert runner.elastic_stats().weight_offload_count == 1
+        model_a = runner._engine._worker.slots["a"].model_runner.model
+        assert all(b.numel() > 0 for b in model_a.buffers() if b.device.type == "cuda")
+
+        # Verify soft-limit wake failure rolls back atomically so retry succeeds.
+        with pytest.raises(ValueError, match="soft limit"):
+            runner._engine._worker.wake_slot_weights("b", limit=1)
+        assert (
+            runner._engine._worker.slots["b"].memory.state
+            is SlotState.WEIGHTS_OFFLOADED
+        )
+        assert runner._engine._worker.slots["b"].memory.offloaded_weight_bytes == (
+            freed_weights
+        )
+
+        # Grow slot "a" across multiple VMM granules so we can pin a tail block.
+        controller.extend(slot_a)
+        cache_a = runner._engine._worker.slots["a"].model_runner.extensible_kv_cache
+        assert cache_a is not None
+        min_bytes = cache_a.physical_bytes_for(cache_a.min_committed_blocks + 3)
+        assert cache_a.physical_bytes > min_bytes
+
+        # 2. Fragment by allocating a live request on high-index blocks while
+        # freeing low-index blocks; verify zero-temp-buffer GPU compaction.
+        pool_a = slot_a.scheduler.kv_cache_manager.block_pool
+        boundary = cache_a.blocks_within(min_bytes)
+        low_free = [b for b in pool_a.blocks[1:boundary] if b.ref_cnt == 0]
+        pool_a.touch(low_free)
+        h_frag = runner.add_request("a", "frag", shared_prompt, params)
+        runner.step()  # prefills into high-index blocks
+        pool_a.free_blocks(low_free)
+
+        freed_vmm = controller.shrink_active(slot_a)
+        assert freed_vmm > 0
+        assert runner.elastic_stats().compaction_count >= 1
+        assert runner.elastic_stats().compacted_blocks >= 1
+        compacted_out = {
+            item.handle: list(item.output.outputs[0].token_ids)
+            for item in runner.run_until_complete()
+        }
+        assert compacted_out[h_frag] == ref_out["a"]
+
+        # 3. Run two identical-prefix requests on "a" to assert actual prefix
+        # cache hits, and wake offloaded slot "b" on retry with exact parity.
+        h_a1 = runner.add_request("a", "prefix-seed", shared_prompt, params)
+        seed_out = {
+            item.handle: list(item.output.outputs[0].token_ids)
+            for item in runner.run_until_complete()
+        }
+        assert seed_out[h_a1] == ref_out["a"]
+        assert len(pool_a.cached_block_hash_to_block) >= 2
+
+        h_a2 = runner.add_request("a", "prefix-hit", shared_prompt, params)
+        req_a2 = slot_a.scheduler.requests[h_a2.internal_request_id]
+        computed_blocks, num_computed, *_ = (
+            slot_a.scheduler.kv_cache_manager.get_computed_blocks(req_a2)
+        )
+        assert num_computed >= 16 and len(computed_blocks.blocks[0]) >= 1
+
+        h_b = runner.add_request("b", "wake-weights", shared_prompt, params)
+        assert runner.elastic_stats().weight_wake_count == 1
+        assert avail_before_reclaim >= 0
+        final_out = {
+            item.handle: list(item.output.outputs[0].token_ids)
+            for item in runner.run_until_complete()
+        }
+        assert final_out[h_a2] == ref_out["a"]
+        assert final_out[h_b] == ref_out["b"]

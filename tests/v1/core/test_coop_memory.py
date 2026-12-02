@@ -17,6 +17,7 @@ def test_slot_state_transitions():
 
     mem.transition(SlotState.DRAINING)
     mem.transition(SlotState.IDLE_RECLAIMED)
+    mem.transition(SlotState.WEIGHTS_OFFLOADED)
     mem.transition(SlotState.REHYDRATING)
     mem.transition(SlotState.SERVING)
 
@@ -52,4 +53,12 @@ def test_global_memory_ledger_reserve_grant_shrink_and_release():
     assert ledger.available_cache_bytes == 5
 
     assert ledger.release_slot("b") == 20
+    assert ledger.available_cache_bytes == 25
+
+    # Offloading weights expands cache_budget and available_cache_bytes.
+    ledger.release_weight_bytes("b", 40)
+    assert ledger.cache_budget == 120
+    assert ledger.available_cache_bytes == 65
+    assert ledger.reserve_weight_bytes("b") == 40
+    assert ledger.cache_budget == 80
     assert ledger.available_cache_bytes == 25

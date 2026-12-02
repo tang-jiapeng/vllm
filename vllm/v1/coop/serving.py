@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -17,9 +17,10 @@ from uuid import uuid4
 
 import yaml
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from vllm import envs
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
@@ -134,8 +135,47 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         engine_kwargs.setdefault("stream_interval", 1)
 
         use_graph = entry.get("cudagraph_decode_only", True)
+        use_compile = bool(entry.get("torch_compile", False))
         use_encoder_graph = bool(entry.get("cudagraph_mm_encoder", False))
-        if use_graph:
+        cg_mode_name = entry.get("cudagraph_mode")
+        parsed_cg_mode: CUDAGraphMode | None = None
+        if cg_mode_name is not None:
+            if not isinstance(cg_mode_name, str):
+                raise ValueError(
+                    f"Slot {model_id!r}: cudagraph_mode must be a string, got "
+                    f"{type(cg_mode_name).__name__}"
+                )
+            try:
+                parsed_cg_mode = CUDAGraphMode[cg_mode_name.upper()]
+            except KeyError as exc:
+                raise ValueError(
+                    f"Slot {model_id!r}: unknown cudagraph_mode {cg_mode_name!r}"
+                ) from exc
+        if use_compile:
+            engine_kwargs["enforce_eager"] = False
+            compilation = CompilationConfig(
+                mode=CompilationMode.VLLM_COMPILE,
+                cudagraph_mode=(
+                    parsed_cg_mode
+                    if parsed_cg_mode is not None
+                    else CUDAGraphMode.FULL_AND_PIECEWISE
+                ),
+                cudagraph_mm_encoder=use_encoder_graph,
+            )
+        elif parsed_cg_mode is not None:
+            engine_kwargs["enforce_eager"] = parsed_cg_mode == CUDAGraphMode.NONE
+            max_seqs = int(engine_kwargs["max_num_seqs"])
+            compilation = CompilationConfig(
+                mode=CompilationMode.NONE,
+                cudagraph_mode=parsed_cg_mode,
+                cudagraph_mm_encoder=use_encoder_graph,
+                decode_cudagraph_capture_request_sizes=(
+                    list(range(1, max_seqs + 1))
+                    if parsed_cg_mode == CUDAGraphMode.FULL_DECODE_ONLY
+                    else None
+                ),
+            )
+        elif use_graph:
             engine_kwargs["enforce_eager"] = False
             max_seqs = int(engine_kwargs["max_num_seqs"])
             compilation = CompilationConfig(
@@ -161,6 +201,7 @@ def load_coop_config(path: str | Path) -> CoopConfig:
                 vllm_config=vllm_cfg,
                 max_queued_reqs=entry.get("max_queued_reqs", 64),
                 static_cache_fraction=entry.get("static_cache_fraction"),
+                min_kv_fraction=entry.get("min_kv_fraction"),
                 gpu_time_weight=float(entry.get("gpu_time_weight", 1.0)),
                 stream_priority=int(entry.get("stream_priority", 0)),
             )
@@ -189,6 +230,10 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         scheduling_policy=raw.get("scheduling_policy", "round_robin"),
         graph_pool_mode=raw.get("graph_pool_mode", "shared"),
         peer_aware_chunk_tokens=int(peer_chunk) if peer_chunk is not None else None,
+        vmm_rebalance_cooldown_ms=float(raw.get("vmm_rebalance_cooldown_ms", 0.0)),
+        vmm_tail_compaction=bool(raw.get("vmm_tail_compaction", False)),
+        weight_elasticity=raw.get("weight_elasticity", "resident"),
+        offload_weights_after_ms=float(raw.get("offload_weights_after_ms", 0.0)),
     )
 
 
@@ -218,10 +263,29 @@ def _check_model(engine: AsyncCoopEngine, model_id: str) -> JSONResponse | None:
     return None
 
 
+def _prom_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
 def build_coop_app(
-    engine: AsyncCoopEngine, *, manage_lifecycle: bool = False
+    engine: AsyncCoopEngine,
+    *,
+    manage_lifecycle: bool = False,
+    api_keys: Sequence[str] | None = None,
 ) -> FastAPI:
     """Create a FastAPI app serving all `N` co-resident models in `engine`."""
+    req_counts: dict[str, int] = {mid: 0 for mid in engine.model_ids}
+    prompt_tok_counts: dict[str, int] = {mid: 0 for mid in engine.model_ids}
+    completion_tok_counts: dict[str, int] = {mid: 0 for mid in engine.model_ids}
+
+    def _record_usage(
+        model_id: str, prompt_tokens: int, completion_tokens: int
+    ) -> None:
+        req_counts[model_id] = req_counts.get(model_id, 0) + 1
+        prompt_tok_counts[model_id] = prompt_tok_counts.get(model_id, 0) + prompt_tokens
+        completion_tok_counts[model_id] = (
+            completion_tok_counts.get(model_id, 0) + completion_tokens
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -234,6 +298,16 @@ def build_coop_app(
                 await engine.aclose()
 
     app = FastAPI(title="vLLM Multi-Model Coop Server", lifespan=lifespan)
+    # Enforce native Bearer authentication when --api-key or VLLM_API_KEY is set.
+    tokens = [
+        k for k in (api_keys if api_keys is not None else [envs.VLLM_API_KEY]) if k
+    ]
+    if tokens:
+        from vllm.entrypoints.serve.middleware.authenticate import (
+            AuthenticationMiddleware,
+        )
+
+        app.add_middleware(AuthenticationMiddleware, tokens=tokens)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -272,6 +346,92 @@ def build_coop_app(
             "spatial_stats": asdict(spatial),
         }
 
+    @app.get("/metrics")
+    async def metrics() -> PlainTextResponse:
+        ledger = await engine.memory_ledger()
+        elastic = await engine.elastic_stats()
+        spatial = await engine.spatial_stats()
+        lines = [
+            "# HELP vllm_coop_cache_budget_bytes Shared KV cache budget in bytes.",
+            "# TYPE vllm_coop_cache_budget_bytes gauge",
+            f"vllm_coop_cache_budget_bytes {ledger.cache_budget}",
+            "# HELP vllm_coop_available_cache_bytes Free shared KV cache bytes.",
+            "# TYPE vllm_coop_available_cache_bytes gauge",
+            f"vllm_coop_available_cache_bytes {ledger.available_cache_bytes}",
+            "# HELP vllm_coop_slot_kv_bytes Physical KV cache bytes per slot.",
+            "# TYPE vllm_coop_slot_kv_bytes gauge",
+        ]
+        for mid in engine.model_ids:
+            label = _prom_escape(mid)
+            lines.append(
+                f'vllm_coop_slot_kv_bytes{{model="{label}"}} '
+                f"{ledger.slot_bytes.get(mid, 0)}"
+            )
+        lines.extend(
+            [
+                "# HELP vllm_coop_requests_total Completed HTTP requests per slot.",
+                "# TYPE vllm_coop_requests_total counter",
+            ]
+        )
+        for mid in engine.model_ids:
+            label = _prom_escape(mid)
+            lines.append(
+                f'vllm_coop_requests_total{{model="{label}"}} {req_counts.get(mid, 0)}'
+            )
+        lines.extend(
+            [
+                "# HELP vllm_coop_prompt_tokens_total Prompt tokens processed.",
+                "# TYPE vllm_coop_prompt_tokens_total counter",
+            ]
+        )
+        for mid in engine.model_ids:
+            label = _prom_escape(mid)
+            lines.append(
+                f'vllm_coop_prompt_tokens_total{{model="{label}"}} '
+                f"{prompt_tok_counts.get(mid, 0)}"
+            )
+        lines.extend(
+            [
+                "# HELP vllm_coop_completion_tokens_total Completion tokens generated.",
+                "# TYPE vllm_coop_completion_tokens_total counter",
+            ]
+        )
+        for mid in engine.model_ids:
+            label = _prom_escape(mid)
+            lines.append(
+                f'vllm_coop_completion_tokens_total{{model="{label}"}} '
+                f"{completion_tok_counts.get(mid, 0)}"
+            )
+        lines.extend(
+            [
+                "# TYPE vllm_coop_vmm_reclaims_total counter",
+                f"vllm_coop_vmm_reclaims_total {elastic.reclaim_count}",
+                "# TYPE vllm_coop_vmm_active_shrinks_total counter",
+                f"vllm_coop_vmm_active_shrinks_total {elastic.active_shrink_count}",
+                "# TYPE vllm_coop_vmm_compactions_total counter",
+                f"vllm_coop_vmm_compactions_total {elastic.compaction_count}",
+                "# TYPE vllm_coop_vmm_compacted_blocks_total counter",
+                f"vllm_coop_vmm_compacted_blocks_total {elastic.compacted_blocks}",
+                "# TYPE vllm_coop_weight_offloads_total counter",
+                f"vllm_coop_weight_offloads_total {elastic.weight_offload_count}",
+                "# TYPE vllm_coop_weight_wakes_total counter",
+                f"vllm_coop_weight_wakes_total {elastic.weight_wake_count}",
+                "# TYPE vllm_coop_spatial_overlapped_steps_total counter",
+                f"vllm_coop_spatial_overlapped_steps_total {spatial.overlapped_steps}",
+                "# TYPE vllm_coop_spatial_serialized_steps_total counter",
+                f"vllm_coop_spatial_serialized_steps_total {spatial.serialized_steps}",
+                "# TYPE vllm_coop_spatial_ooo_completions_total counter",
+                (
+                    "vllm_coop_spatial_ooo_completions_total "
+                    f"{spatial.out_of_order_completions}"
+                ),
+            ]
+        )
+        return PlainTextResponse(
+            "\n".join(lines) + "\n",
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
     @app.post("/v1/completions", response_model=None)
     async def completions(req: _CompletionRequest) -> Any:
         if (err := _check_model(engine, req.model)) is not None:
@@ -286,11 +446,19 @@ def build_coop_app(
         if req.stream:
 
             async def event_stream() -> AsyncIterator[str]:
+                prompt_tokens = 0
+                completion_tokens = 0
+                completed = False
                 try:
                     async for out in engine.generate(
                         req.model, req.prompt, params, request_id=req_id
                     ):
+                        if not prompt_tokens and out.prompt_token_ids is not None:
+                            prompt_tokens = len(out.prompt_token_ids)
                         choice = out.outputs[0]
+                        completion_tokens += len(choice.token_ids)
+                        if out.finished:
+                            completed = True
                         payload = {
                             "id": req_id,
                             "object": "text_completion",
@@ -305,6 +473,8 @@ def build_coop_app(
                             ],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
+                    if completed:
+                        _record_usage(req.model, prompt_tokens, completion_tokens)
                 except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
                     err_body = {
                         "error": {
@@ -336,6 +506,7 @@ def build_coop_app(
         choice = final.outputs[0]
         prompt_tokens = len(final.prompt_token_ids or ())
         completion_tokens = len(choice.token_ids)
+        _record_usage(req.model, prompt_tokens, completion_tokens)
         return {
             "id": req_id,
             "object": "text_completion",
@@ -375,11 +546,19 @@ def build_coop_app(
 
             async def event_stream() -> AsyncIterator[str]:
                 first = True
+                prompt_tokens = 0
+                completion_tokens = 0
+                completed = False
                 try:
                     async for out in engine.generate(
                         req.model, prompt, params, request_id=req_id
                     ):
+                        if not prompt_tokens and out.prompt_token_ids is not None:
+                            prompt_tokens = len(out.prompt_token_ids)
                         choice = out.outputs[0]
+                        completion_tokens += len(choice.token_ids)
+                        if out.finished:
+                            completed = True
                         delta: dict[str, Any] = {"content": choice.text}
                         if first:
                             delta["role"] = "assistant"
@@ -398,6 +577,8 @@ def build_coop_app(
                             ],
                         }
                         yield f"data: {json.dumps(payload)}\n\n"
+                    if completed:
+                        _record_usage(req.model, prompt_tokens, completion_tokens)
                 except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
                     err_body = {
                         "error": {
@@ -429,6 +610,7 @@ def build_coop_app(
         choice = final.outputs[0]
         prompt_tokens = len(final.prompt_token_ids or ())
         completion_tokens = len(choice.token_ids)
+        _record_usage(req.model, prompt_tokens, completion_tokens)
         return {
             "id": req_id,
             "object": "chat.completion",
@@ -451,19 +633,45 @@ def build_coop_app(
     return app
 
 
-def main() -> None:
+def serve_coop_config(
+    config_path: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    api_keys: Sequence[str] | None = None,
+    ssl_keyfile: str | None = None,
+    ssl_certfile: str | None = None,
+    ssl_ca_certs: str | None = None,
+    ssl_cert_reqs: int = 0,
+    ssl_ciphers: str | None = None,
+) -> None:
+    """Load a Coop config file and launch its OpenAI-compatible HTTP server."""
     import uvicorn
 
+    config = load_coop_config(config_path)
+    engine = AsyncCoopEngine(config)
+    app = build_coop_app(engine, manage_lifecycle=True, api_keys=api_keys)
+    uvicorn_kwargs: dict[str, Any] = {}
+    if ssl_keyfile is not None:
+        uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
+    if ssl_certfile is not None:
+        uvicorn_kwargs["ssl_certfile"] = ssl_certfile
+    if ssl_ca_certs is not None:
+        uvicorn_kwargs["ssl_ca_certs"] = ssl_ca_certs
+    if ssl_cert_reqs:
+        uvicorn_kwargs["ssl_cert_reqs"] = ssl_cert_reqs
+    if ssl_ciphers is not None:
+        uvicorn_kwargs["ssl_ciphers"] = ssl_ciphers
+    uvicorn.run(app, host=host, port=port, **uvicorn_kwargs)
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-
-    config = load_coop_config(args.config)
-    engine = AsyncCoopEngine(config)
-    app = build_coop_app(engine, manage_lifecycle=True)
-    uvicorn.run(app, host=args.host, port=args.port)
+    serve_coop_config(args.config, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

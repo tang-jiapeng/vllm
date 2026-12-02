@@ -373,3 +373,73 @@ def test_coop_per_slot_graph_pool_and_gpu_time_drr_parity(tiny_graph_model):
     assert stats.graph_pool_mode == "per_slot"
     assert stats.enabled is True
     assert stats.overlapped_steps >= 1
+
+
+def test_coop_torch_compile_full_and_piecewise_parity(tiny_graph_model):
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    long_prompt = [2, 3, 4, 5] * 4
+
+    def make_compiled_slot(model_id: str) -> SlotSpec:
+        cfg = EngineArgs(
+            model=str(tiny_graph_model),
+            dtype="float16",
+            enforce_eager=False,
+            load_format="dummy",
+            max_model_len=64,
+            max_num_seqs=2,
+            max_num_batched_tokens=64,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enable_extensible_kv_cache=False,
+            async_scheduling=False,
+            skip_tokenizer_init=True,
+            compilation_config=CompilationConfig(
+                mode=CompilationMode.VLLM_COMPILE,
+                cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+                cudagraph_capture_sizes=[1, 2, 4, 8, 16],
+            ),
+        ).create_engine_config()
+        return SlotSpec(model_id, cfg, max_queued_reqs=2, static_cache_fraction=0.05)
+
+    eager_cfg = CoopConfig(
+        slots=tuple(
+            SlotSpec(
+                mid,
+                _make_slot_config(tiny_graph_model, graph=True),
+                max_queued_reqs=2,
+                static_cache_fraction=0.05,
+            )
+            for mid in ("a", "b")
+        ),
+        device_soft_limit_bytes=2 << 30,
+        safety_margin_bytes=128 << 20,
+        async_pipeline=True,
+    )
+    with CoopOfflineRunner(eager_cfg) as ref_runner:
+        ref_runner.add_request("a", "r1", [2, 3], params)
+        ref_runner.add_request("b", "r1", long_prompt, params)
+        ref_tokens = {
+            item.model_id: list(item.output.outputs[0].token_ids)
+            for item in ref_runner.run_until_complete()
+        }
+
+    compiled_cfg = CoopConfig(
+        slots=(make_compiled_slot("a"), make_compiled_slot("b")),
+        device_soft_limit_bytes=2 << 30,
+        safety_margin_bytes=128 << 20,
+        async_pipeline=True,
+        graph_pool_mode="per_slot",
+        spatial_mode="concurrent",
+    )
+    with CoopOfflineRunner(compiled_cfg) as runner:
+        worker = runner._engine._worker
+        assert worker.slots["a"].has_piecewise_graphs is True
+        assert worker.slots["b"].has_piecewise_graphs is True
+        assert worker.slots["a"].graph_pool != worker.slots["b"].graph_pool
+        runner.add_request("a", "r1", [2, 3], params)
+        runner.add_request("b", "r1", long_prompt, params)
+        compiled_tokens = {
+            item.model_id: list(item.output.outputs[0].token_ids)
+            for item in runner.run_until_complete()
+        }
+    assert compiled_tokens == ref_tokens

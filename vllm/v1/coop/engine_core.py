@@ -9,12 +9,14 @@ from dataclasses import replace as dataclass_replace
 from threading import Lock, get_ident
 from time import monotonic, sleep
 from traceback import clear_frames
+from typing import Any
 
 from msgspec.structs import replace
 
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams, SamplingType
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.kv_cache import CommittedBlockGate
 from vllm.v1.coop.memory import (
@@ -31,7 +33,11 @@ from vllm.v1.coop.slot import (
 )
 from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
 from vllm.v1.coop.worker import CoopMultiModelWorker, use_slot_context
-from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import (
+    get_request_block_hasher,
+    init_none_hash,
+    resolve_kv_cache_block_sizes,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
@@ -163,6 +169,8 @@ def _step_may_replay_graph(
     """Mirror native decode_graph_eligible conservatively for shared-pool safety."""
     if not worker_slot.graph_captured or not scheduled.total_num_scheduled_tokens:
         return False
+    if worker_slot.has_piecewise_graphs:
+        return True
     if len(scheduled.num_scheduled_tokens) > worker_slot.captured_decode_max_reqs:
         return False
     for req_id, tokens in scheduled.num_scheduled_tokens.items():
@@ -225,6 +233,7 @@ class CoopEngineCore:
         self._overlapped_steps = 0
         self._serialized_steps = 0
         self._out_of_order_completions = 0
+        self._prefix_hash_initialized = False
         self._ewma_decode_ms: dict[str, float] = {
             mid: _DEFAULT_DECODE_EWMA_MS for mid in self._slot_order
         }
@@ -239,12 +248,15 @@ class CoopEngineCore:
             self._cleanup.callback(self.slots.clear)
             self._cleanup.callback(self._shutdown_schedulers)
             for worker_slot in self._worker.slots.values():
-                scheduler, gate, manager = self._build_scheduler(worker_slot)
+                scheduler, gate, manager, block_hasher = self._build_scheduler(
+                    worker_slot
+                )
                 self.slots[worker_slot.spec.model_id] = EngineModelSlot(
                     worker_slot.spec,
                     scheduler,
                     committed_block_gate=gate,
                     structured_output_manager=manager,
+                    block_hasher=block_hasher,
                 )
             if config.elastic_mode != "static":
                 self._memory_controller = VMMKVPoolController(
@@ -253,6 +265,10 @@ class CoopEngineCore:
                     allow_active_shrink=config.elastic_mode == "shared_vmm",
                     idle_after_ms=config.reclaim_idle_after_ms,
                     active_headroom_blocks=config.active_shrink_headroom_blocks,
+                    rebalance_cooldown_ms=config.vmm_rebalance_cooldown_ms,
+                    allow_tail_compaction=config.vmm_tail_compaction,
+                    weight_elasticity=config.weight_elasticity,
+                    offload_weights_after_ms=config.offload_weights_after_ms,
                 )
         except BaseException as error:
             self._fail(error)
@@ -260,7 +276,7 @@ class CoopEngineCore:
 
     def _build_scheduler(
         self, worker_slot: WorkerModelSlot
-    ) -> tuple[Scheduler, CommittedBlockGate | None, StructuredOutputManager]:
+    ) -> tuple[Scheduler, CommittedBlockGate | None, StructuredOutputManager, Any]:
         spec = worker_slot.spec
         cfg = spec.vllm_config
         cache = worker_slot.scheduler_kv_cache_config
@@ -270,6 +286,15 @@ class CoopEngineCore:
                 cfg.scheduler_config.enable_chunked_prefill = False
             manager = StructuredOutputManager(cfg)
             block_size, hash_block_size = resolve_kv_cache_block_sizes(cache, cfg)
+            block_hasher = None
+            if cfg.cache_config.enable_prefix_caching:
+                hash_fn = get_hash_fn_by_name(cfg.cache_config.prefix_caching_hash_algo)
+                if not self._prefix_hash_initialized:
+                    init_none_hash(hash_fn)
+                    self._prefix_hash_initialized = True
+                block_hasher = get_request_block_hasher(
+                    hash_block_size, hash_fn, cfg.num_hash_lookahead_tokens
+                )
             scheduler = Scheduler(
                 cfg,
                 cache,
@@ -284,7 +309,7 @@ class CoopEngineCore:
                     scheduler.kv_cache_manager.block_pool,
                     extensible.num_committed_blocks,
                 )
-        return scheduler, gate, manager
+        return scheduler, gate, manager, block_hasher
 
     def _replace_scheduler(self, slot: EngineModelSlot) -> None:
         slot.scheduler.shutdown()
@@ -295,6 +320,7 @@ class CoopEngineCore:
             slot.scheduler,
             slot.committed_block_gate,
             slot.structured_output_manager,
+            slot.block_hasher,
         ) = self._build_scheduler(worker_slot)
 
     def _shutdown_schedulers(self) -> None:
@@ -351,10 +377,9 @@ class CoopEngineCore:
             )
         _validate_sampler_limits(params, len(tokens))
 
-        if (
-            self._memory_controller is not None
-            and self._worker.slots[model_id].memory.state is SlotState.IDLE_RECLAIMED
-        ):
+        if self._memory_controller is not None and self._worker.slots[
+            model_id
+        ].memory.state in (SlotState.IDLE_RECLAIMED, SlotState.WEIGHTS_OFFLOADED):
             try:
                 self._memory_controller.wake(
                     self.slots,
@@ -377,7 +402,7 @@ class CoopEngineCore:
         try:
             native_request = Request.from_engine_core_request(
                 replace(request, request_id=handle.internal_request_id),
-                block_hasher=None,
+                block_hasher=slot.block_hasher,
             )
         except BaseException:
             self._retire(handle.internal_request_id)
@@ -462,6 +487,16 @@ class CoopEngineCore:
             serialized_steps=self._serialized_steps,
             out_of_order_completions=self._out_of_order_completions,
         )
+
+    def maintain_idle(self) -> None:
+        """Advance elastic idle maintenance even when no requests are active."""
+        self.check_running()
+        if self._memory_controller is not None:
+            self._memory_controller.maintain(
+                self.slots,
+                monotonic(),
+                in_flight_models=self._in_flight_models,
+            )
 
     def step(self) -> CoopStepResult:
         """Advance runnable slots and finalize the first ready step."""

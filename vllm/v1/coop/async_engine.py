@@ -314,6 +314,7 @@ class AsyncCoopEngine:
                     elif not self._stop.is_set() and self._commands.empty():
                         self._wakeup.wait(timeout=0.0005)
                 elif not self._stop.is_set() and self._commands.empty():
+                    runner.maintain_idle()
                     self._wakeup.wait(timeout=0.05)
         except BaseException as error:
             with self._state_lock:
