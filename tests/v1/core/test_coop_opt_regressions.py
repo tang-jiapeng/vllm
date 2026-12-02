@@ -322,3 +322,40 @@ def test_rocm_hw_queue_configuration_and_contiguous_stream_binding(monkeypatch):
     configure_rocm_hw_queues(2)
     assert os.environ["GPU_MAX_HW_QUEUES"] == "16"
 
+
+def test_ipc_init_error_surfaces_instead_of_masked_exit(tiny_llama_dir: Path):
+    """Issue 6 regression: child _InitErrorEvent must flush before exit."""
+    bad_cfg = tiny_llama_dir / "does_not_exist.json"
+    dummy_cfg = CoopConfig(
+        slots=(_make_slot(tiny_llama_dir, "a"),),
+        device_soft_limit_bytes=_soft_limit_bytes(4),
+    )
+
+    async def _run() -> None:
+        engine = IPCAsyncCoopEngine(bad_cfg, dummy_cfg)
+        with pytest.raises(RuntimeError, match="Coop IPC EngineCore init failed:"):
+            await asyncio.wait_for(engine.start(), timeout=15.0)
+        await engine.aclose()
+
+    asyncio.run(_run())
+
+
+def test_ready_orders_prunes_stale_notifications():
+    """Issue 5 regression: late waiter notifications must not leak _ready_orders."""
+    from queue import SimpleQueue
+    from types import SimpleNamespace
+
+    from vllm.v1.coop.engine_core import CoopEngineCore
+
+    fake = SimpleNamespace(
+        _ready_queue=SimpleQueue(),
+        _ready_orders=set(),
+        _slot_queues={"a": [SimpleNamespace(launch_order=42)]},
+        _all_in_flight=lambda: [SimpleNamespace(launch_order=42)],
+    )
+    fake._ready_queue.put(("a", 41))  # stale order already harvested
+    fake._ready_queue.put(("a", 42))  # active order
+    CoopEngineCore._drain_ready_queue(fake)  # type: ignore[arg-type]
+    assert fake._ready_orders == {42}
+
+

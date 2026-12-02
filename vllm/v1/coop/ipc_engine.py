@@ -243,10 +243,12 @@ def _coop_engine_core_proc(
             with suppress(Exception):
                 engine.close()
         cmd_sock.close(linger=0)
-        out_sock.close(linger=0)
+        # Allow libzmq I/O thread time to flush _InitErrorEvent before exiting.
+        out_sock.close(linger=1000)
         ctx.term()
         return
 
+    sent_fatal = False
     try:
         while not stop_ev.is_set():
             wakeup.clear()
@@ -273,6 +275,7 @@ def _coop_engine_core_proc(
                         )
                         if engine.failed:
                             _send(_FatalEvent(err_msg))
+                            sent_fatal = True
                             stop_ev.set()
                             break
                 elif isinstance(msg, _CancelCmd):
@@ -328,13 +331,14 @@ def _coop_engine_core_proc(
         logger.exception("Coop IPC EngineCore loop failed")
         with suppress(Exception):
             _send(_FatalEvent(f"{type(error).__name__}: {error}"))
+            sent_fatal = True
     finally:
         stop_ev.set()
         reader.join(timeout=2.0)
         with suppress(Exception):
             engine.close()
         cmd_sock.close(linger=0)
-        out_sock.close(linger=0)
+        out_sock.close(linger=1000 if sent_fatal else 0)
         ctx.term()
 
 
@@ -453,18 +457,20 @@ class IPCAsyncCoopEngine:
                 )
             set_torch_threads_for_runtime()
 
-            # Wait for EngineCore child readiness.
+            # Wait for EngineCore child readiness. Always check buffered IPC
+            # messages before failing on child exit so _InitErrorEvent is never
+            # masked by a fast-exiting child process.
             while True:
-                if not self._proc.is_alive():
-                    rc = self._proc.exitcode
-                    raise RuntimeError(
-                        f"Coop IPC EngineCore exited during startup (rc={rc})"
-                    )
                 try:
                     frames = await asyncio.wait_for(
                         self._out_sock.recv_multipart(), timeout=1.0
                     )
                 except asyncio.TimeoutError:
+                    if not self._proc.is_alive():
+                        rc = self._proc.exitcode
+                        raise RuntimeError(
+                            f"Coop IPC EngineCore exited during startup (rc={rc})"
+                        ) from None
                     continue
                 msg = self._decoder.decode(frames)
                 if isinstance(msg, _ReadyEvent):
@@ -539,7 +545,11 @@ class IPCAsyncCoopEngine:
         qid = uuid4().hex
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending_queries[qid] = fut
-        await self._send_cmd(_QueryCmd(qid=qid, name=name, wait=wait))
+        try:
+            await self._send_cmd(_QueryCmd(qid=qid, name=name, wait=wait))
+        except BaseException:
+            self._pending_queries.pop(qid, None)
+            raise
         return await fut
 
     async def memory_ledger(self) -> MemoryLedgerSnapshot:
@@ -639,6 +649,7 @@ class IPCAsyncCoopEngine:
         finally:
             self._active_renders -= 1
 
+        self._check_ready()
         queue: asyncio.Queue[object] = asyncio.Queue()
         admit_fut: asyncio.Future[RequestHandle] = loop.create_future()
         tag = uuid4().hex
@@ -652,7 +663,11 @@ class IPCAsyncCoopEngine:
             wire_req = replace(req, prompt_token_ids=prompt_ids)
         else:
             wire_req = req
-        await self._send_cmd(_AddCmd(tag=tag, model_id=model_id, request=wire_req))
+        try:
+            await self._send_cmd(_AddCmd(tag=tag, model_id=model_id, request=wire_req))
+        except BaseException:
+            self._pending_admits.pop(tag, None)
+            raise
 
         handle: RequestHandle | None = None
         finished = False

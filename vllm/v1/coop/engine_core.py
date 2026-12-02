@@ -1080,10 +1080,12 @@ class CoopEngineCore:
         return True
 
     def _drain_ready_queue(self) -> None:
+        active_orders = {p.launch_order for p in self._all_in_flight()}
         while True:
             try:
                 _, order = self._ready_queue.get_nowait()
-                self._ready_orders.add(order)
+                if order in active_orders:
+                    self._ready_orders.add(order)
             except Empty:
                 return
 
@@ -1109,7 +1111,8 @@ class CoopEngineCore:
                 # copy_event.synchronize() finishes first (0% polling CPU).
                 while (pending := self._find_ready()) is None:
                     _, order = self._ready_queue.get()
-                    self._ready_orders.add(order)
+                    if any(p.launch_order == order for p in self._all_in_flight()):
+                        self._ready_orders.add(order)
             elif len(heads) > 1 and self._worker.spatial_stats.enabled:
                 # Non-blocking multi-stream poll (avoids ROCm blocking sync
                 # lock contention while harvesting whichever stream finishes first).
