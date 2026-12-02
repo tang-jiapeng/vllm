@@ -301,3 +301,94 @@ def test_async_coop_engine_cancels_resolved_admit_and_enforces_backpressure():
             await anext(engine.generate("a", "after", params))
 
     asyncio.run(run())
+
+
+@pytest.mark.cpu_test
+def test_async_coop_engine_render_cancel_backpressure_and_typed_mm_schema():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as ThreadEvent
+    from types import SimpleNamespace
+
+    from pydantic import ValidationError
+
+    from vllm.v1.coop.serving import _ChatCompletionRequest
+
+    class _FakeSlot:
+        model_id = "vlm"
+
+    class _FakeConfig:
+        slots = (_FakeSlot(),)
+
+    started = ThreadEvent()
+    release = ThreadEvent()
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    class _BlockingRenderer:
+        tokenizer = None
+        _mm_executor = executor
+
+        def render_chat(self, conversations, chat_params):
+            started.set()
+            release.wait(timeout=5)
+            return conversations, [{"type": "multimodal", "prompt_token_ids": [1, 2]}]
+
+    async def run() -> None:
+        engine = AsyncCoopEngine(
+            _FakeConfig(),  # type: ignore[arg-type]
+            max_concurrent_renders=1,
+        )
+        engine._renderers = {
+            "vlm": (
+                _BlockingRenderer(),
+                SimpleNamespace(supports_multimodal_inputs=True),
+            )
+        }
+        engine._accepting = True
+
+        valid_messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/png;base64,AA==",
+                            "detail": "low",
+                        },
+                    },
+                    {"type": "text", "text": "describe"},
+                ],
+            }
+        ]
+        parsed = _ChatCompletionRequest(model="vlm", messages=valid_messages)
+        assert isinstance(parsed.messages[0].content, list)
+
+        # Malformed multimodal part is rejected by typed schema (HTTP 422).
+        with pytest.raises(ValidationError):
+            _ChatCompletionRequest(
+                model="vlm",
+                messages=[{"role": "user", "content": [{"type": "image_url", "x": 1}]}],
+            )
+
+        # Start one render, verify backpressure rejects a 2nd concurrent render,
+        # and verify cancellation keeps _active_renders=1 until worker exits.
+        task = asyncio.create_task(engine.render_chat("vlm", valid_messages))
+        await asyncio.to_thread(started.wait, 5)
+        assert engine._commands.empty()
+        with pytest.raises(CoopQueueFullError):
+            await engine.render_chat("vlm", valid_messages)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Worker thread is still blocked; _active_renders must not drop early.
+        assert engine._active_renders == 1
+        release.set()
+        await asyncio.to_thread(executor.shutdown, True)
+        assert engine._active_renders == 0
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        executor.shutdown(wait=True)

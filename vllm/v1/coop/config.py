@@ -22,6 +22,10 @@ class SlotSpec:
     """Maximum number of admitted requests, including running requests."""
     static_cache_fraction: float | None = Field(default=None, gt=0, le=1)
     """Share of the startup cache budget. Unspecified slots split the remainder."""
+    gpu_time_weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    """Relative GPU-time share used by `scheduling_policy='gpu_time_drr'`."""
+    stream_priority: int = Field(default=0, ge=-1, le=0)
+    """Hardware stream priority (`-1` for high priority, `0` for normal)."""
 
 
 @config(frozen=True)
@@ -51,10 +55,20 @@ class CoopConfig:
     """Minimum idle time in milliseconds before reclaiming an idle slot."""
     active_shrink_headroom_blocks: int = Field(default=2, ge=0)
     """Free tail blocks kept above live blocks during active VMM shrinking."""
-    spatial_mode: Literal["off", "auto", "complementary"] = Field(default="off")
-    """Multi-stream spatial co-execution mode (`off`, `auto`, `complementary`)."""
+    spatial_mode: Literal["off", "auto", "complementary", "concurrent"] = Field(
+        default="off"
+    )
+    """Multi-stream spatial mode (`off`, `auto`, `complementary`, `concurrent`)."""
     spatial_min_speedup_ratio: float = Field(default=1.02, gt=0, allow_inf_nan=False)
     """Minimum probe speedup ratio required for `spatial_mode='auto'` to enable."""
+    scheduling_policy: Literal["round_robin", "gpu_time_drr"] = Field(
+        default="round_robin"
+    )
+    """Cross-slot dispatch policy (`round_robin` or EWMA `gpu_time_drr`)."""
+    graph_pool_mode: Literal["shared", "per_slot"] = Field(default="shared")
+    """CUDA/HIP Graph memory pool sharing (`shared` global or `per_slot` isolated)."""
+    peer_aware_chunk_tokens: int | None = Field(default=None, gt=0)
+    """Optional total scheduled token cap per step when a peer slot is decoding."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:
@@ -65,6 +79,18 @@ class CoopConfig:
             raise ValueError("shared_vmm requires elastic_backend='auto' or 'vmm'")
         if self.spatial_mode != "off" and not self.async_pipeline:
             raise ValueError("spatial_mode requires async_pipeline=True")
+        if self.spatial_mode == "concurrent" and self.graph_pool_mode != "per_slot":
+            has_graphs = sum(
+                1
+                for slot in self.slots
+                if slot.vllm_config.compilation_config.cudagraph_mode
+                != CUDAGraphMode.NONE
+            )
+            if has_graphs > 1:
+                raise ValueError(
+                    "spatial_mode='concurrent' with multiple Graph slots requires "
+                    "graph_pool_mode='per_slot'"
+                )
 
         fractions = [
             slot.static_cache_fraction
@@ -103,6 +129,14 @@ class CoopConfig:
             reason = _unsupported_configuration(cfg)
             if reason is not None:
                 raise ValueError(f"Slot {slot.model_id!r}: {reason}")
+            if (
+                cfg.compilation_config.cudagraph_mm_encoder
+                and self.graph_pool_mode != "per_slot"
+            ):
+                raise ValueError(
+                    f"Slot {slot.model_id!r}: cudagraph_mm_encoder requires "
+                    "graph_pool_mode='per_slot'"
+                )
             if (
                 cfg.parallel_config.assigned_physical_gpu_ids
                 != first.parallel_config.assigned_physical_gpu_ids
@@ -146,8 +180,8 @@ def _unsupported_configuration(cfg: VllmConfig) -> str | None:
     ):
         return "Coop requires a decoder-only autoregressive model"
     mm = model.multimodal_config
-    if mm is not None and (not mm.language_model_only or mm.enable_mm_embeds):
-        return "Coop requires language_model_only for multimodal models"
+    if mm is not None and mm.enable_mm_embeds:
+        return "Coop does not support precomputed multimodal embeddings"
     if compilation.mode != CompilationMode.NONE:
         return "Coop does not support torch.compile"
     if model.enforce_eager:

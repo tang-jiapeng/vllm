@@ -699,6 +699,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         kv_cache_allocation_context: AbstractContextManager | None = None,
         extensible: bool = False,
         shrinkable: bool = False,
+        graph_pool: tuple[int, int] | None = None,
     ) -> None:
         """Initialize the KV cache and everything that depends on its layout.
 
@@ -839,6 +840,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
+            graph_pool=graph_pool,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(

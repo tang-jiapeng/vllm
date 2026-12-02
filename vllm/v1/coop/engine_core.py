@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from threading import Lock, get_ident
-from time import monotonic
+from time import monotonic, sleep
 from traceback import clear_frames
 
 from msgspec.structs import replace
@@ -91,6 +91,11 @@ class CoopStepResult:
     outputs: list[CoopRequestOutput]
 
 
+_DEFAULT_DECODE_EWMA_MS = 25.0
+_DEFAULT_PREFILL_EWMA_MS = 250.0
+_EWMA_ALPHA = 0.25
+
+
 @dataclass(frozen=True)
 class _PendingSlotStep:
     model_id: str
@@ -98,8 +103,56 @@ class _PendingSlotStep:
     scheduled: SchedulerOutput
     raw_output: ModelRunnerOutput | AsyncModelRunnerOutput
     cleaned_count: int
+    launch_order: int = 0
     is_prefill: bool = False
     uses_graph: bool = False
+
+    def is_ready(self) -> bool:
+        raw = self.raw_output
+        if isinstance(raw, AsyncModelRunnerOutput):
+            event = getattr(raw, "copy_event", None)
+            return bool(event.query()) if event is not None else False
+        return True
+
+
+def _min_atomic_schedule_tokens(scheduler: Scheduler) -> int:
+    """Return minimum token budget so unchunked MM items can schedule in one pass."""
+    decoding_reqs = sum(
+        1
+        for req in scheduler.running
+        if req.num_computed_tokens >= req.num_prompt_tokens
+    )
+    if not scheduler.scheduler_config.disable_chunked_mm_input:
+        return max(1, decoding_reqs)
+    prefill_reqs = [
+        req
+        for req in scheduler.running
+        if req.num_computed_tokens < req.num_prompt_tokens
+    ]
+    if scheduler.waiting:
+        prefill_reqs.append(scheduler.waiting.peek_request())
+    min_prefill = 1
+    for req in prefill_reqs:
+        if not req.mm_features:
+            continue
+        computed = req.num_computed_tokens
+        for feat in req.mm_features:
+            end = feat.mm_position.offset + feat.mm_position.length
+            if end <= computed:
+                continue
+            min_prefill = max(min_prefill, end - computed)
+            break
+    return min_prefill + decoding_reqs
+
+
+def _slot_next_is_prefill(slot: EngineModelSlot) -> bool:
+    """Estimate whether the slot's next scheduled step will run prefill."""
+    scheduler = slot.scheduler
+    if scheduler.waiting:
+        return True
+    return any(
+        req.num_computed_tokens < req.num_prompt_tokens for req in scheduler.running
+    )
 
 
 def _step_may_replay_graph(
@@ -157,14 +210,28 @@ class CoopEngineCore:
         self.slots: dict[str, EngineModelSlot] = {}
         self._slot_order = tuple(slot.model_id for slot in config.slots)
         self._next_slot_index = 0
+        self._scheduling_policy = config.scheduling_policy
+        self._graph_pool_mode = config.graph_pool_mode
+        self._peer_aware_chunk_tokens = config.peer_aware_chunk_tokens
+        # Match startup memory ledger's top-2 transient activation peak budget:
+        # at most 2 independent GPU steps execute concurrently at once.
         self._pipeline_depth = (
             2 if config.async_pipeline and len(self._slot_order) > 1 else 1
         )
-        self._in_flight: deque[_PendingSlotStep] = deque()
+        self._in_flight: dict[str, _PendingSlotStep] = {}
         self._in_flight_models: set[str] = set()
         self._next_step_id = 0
+        self._next_launch_order = 0
         self._overlapped_steps = 0
         self._serialized_steps = 0
+        self._out_of_order_completions = 0
+        self._ewma_decode_ms: dict[str, float] = {
+            mid: _DEFAULT_DECODE_EWMA_MS for mid in self._slot_order
+        }
+        self._ewma_prefill_ms: dict[str, float] = {
+            mid: _DEFAULT_PREFILL_EWMA_MS for mid in self._slot_order
+        }
+        self._deficit_ms: dict[str, float] = {mid: 0.0 for mid in self._slot_order}
         self._memory_controller: VMMKVPoolController | None = None
         try:
             self._worker = CoopMultiModelWorker(config)
@@ -255,12 +322,15 @@ class CoopEngineCore:
             or params.max_tokens is None
             or request.pooling_params is not None
             or request.lora_request is not None
-            or request.mm_features
             or request.prompt_embeds is not None
             or request.resumable
             or request.abort_immediately
         ):
-            raise ValueError("Coop requires a single text generation request")
+            raise ValueError("Coop requires a single generation request")
+        if request.mm_features and any(
+            feat.data is None for feat in request.mm_features
+        ):
+            raise ValueError("Coop requires complete multimodal feature data")
         if params.structured_outputs is not None:
             raise ValueError("Coop does not support structured outputs")
         if params.sampling_type == SamplingType.RANDOM:
@@ -340,9 +410,27 @@ class CoopEngineCore:
             self._pending_cancellations.add(internal_id)
             return True
 
+    def _update_step_ewmas(self) -> None:
+        for item in self._worker.step_timer.poll_completed_gpu_ms():
+            if item.gpu_ms is None or item.num_scheduled_tokens <= 0:
+                continue
+            table = (
+                self._ewma_prefill_ms
+                if item.num_prefill_tokens > 0
+                else self._ewma_decode_ms
+            )
+            prev = table.get(item.model_id)
+            if prev is None:
+                table[item.model_id] = item.gpu_ms
+            else:
+                table[item.model_id] = (
+                    _EWMA_ALPHA * item.gpu_ms + (1.0 - _EWMA_ALPHA) * prev
+                )
+
     def drain_telemetry(self, *, wait: bool = False) -> list[StepTelemetry]:
         """Return completed GPU step timings in submission order."""
         self.check_running()
+        self._update_step_ewmas()
         return self._worker.step_timer.harvest_ready(wait=wait)
 
     def has_unfinished_requests(self) -> bool:
@@ -372,12 +460,14 @@ class CoopEngineCore:
             self._worker.spatial_stats,
             overlapped_steps=self._overlapped_steps,
             serialized_steps=self._serialized_steps,
+            out_of_order_completions=self._out_of_order_completions,
         )
 
     def step(self) -> CoopStepResult:
-        """Advance one runnable slot and return native request outputs."""
+        """Advance runnable slots and finalize the first ready step."""
         self.check_running()
         try:
+            self._update_step_ewmas()
             outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
             if self._memory_controller is not None:
                 self._memory_controller.maintain(
@@ -388,29 +478,188 @@ class CoopEngineCore:
             self._fill_pipeline()
             if not self._in_flight:
                 return CoopStepResult(None, 0, 0, outputs)
-            return self._finalize_oldest(outputs)
+            pending = self._pop_ready_or_wait()
+            return self._finalize_step(pending, outputs)
         except BaseException as error:
             self._fail(error)
             raise
 
-    def _pick_next_slot(self) -> EngineModelSlot | None:
-        for _ in self._slot_order:
-            index = self._next_slot_index
-            model_id = self._slot_order[index]
-            self._next_slot_index = (index + 1) % len(self._slot_order)
+    def poll_step(self) -> CoopStepResult:
+        """Advance runnable slots and finalize one ready step without blocking."""
+        self.check_running()
+        try:
+            self._update_step_ewmas()
+            outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
+            if self._memory_controller is not None:
+                self._memory_controller.maintain(
+                    self.slots,
+                    monotonic(),
+                    in_flight_models=self._in_flight_models,
+                )
+            self._fill_pipeline()
+            pending = self._find_ready()
+            if pending is None:
+                return CoopStepResult(None, 0, 0, outputs)
+            oldest_order = min(p.launch_order for p in self._in_flight.values())
+            if pending.launch_order > oldest_order:
+                self._out_of_order_completions += 1
+            del self._in_flight[pending.model_id]
+            self._in_flight_models.remove(pending.model_id)
+            return self._finalize_step(pending, outputs)
+        except BaseException as error:
+            self._fail(error)
+            raise
+
+    def _runnable_slots(self) -> list[EngineModelSlot]:
+        ordered: list[EngineModelSlot] = []
+        n = len(self._slot_order)
+        for offset in range(n):
+            model_id = self._slot_order[(self._next_slot_index + offset) % n]
             if model_id in self._in_flight_models:
                 continue
             slot = self.slots[model_id]
             if slot.scheduler.has_requests():
-                return slot
+                ordered.append(slot)
+        return ordered
+
+    def _pick_complementary(
+        self, candidates: list[EngineModelSlot]
+    ) -> EngineModelSlot | None:
+        if not self._worker.spatial_stats.enabled or not self._in_flight:
+            return None
+        in_flight_prefill = any(p.is_prefill for p in self._in_flight.values())
+        in_flight_decode = any(not p.is_prefill for p in self._in_flight.values())
+        if in_flight_prefill and not in_flight_decode:
+            for slot in candidates:
+                if not _slot_next_is_prefill(slot):
+                    return slot
+        elif in_flight_decode and not in_flight_prefill:
+            for slot in candidates:
+                if _slot_next_is_prefill(slot):
+                    return slot
         return None
+
+    def _pick_next_slot(self) -> EngineModelSlot | None:
+        candidates = self._runnable_slots()
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            chosen = candidates[0]
+            self._advance_rr_past(chosen.spec.model_id)
+            return chosen
+
+        if self._scheduling_policy == "gpu_time_drr":
+            for mid, s in self.slots.items():
+                if mid not in self._in_flight_models and not s.scheduler.has_requests():
+                    self._deficit_ms[mid] = 0.0
+            quantum = max(
+                10.0,
+                min(
+                    200.0,
+                    max(
+                        self._ewma_decode_ms[s.spec.model_id]
+                        / max(s.spec.gpu_time_weight, 1e-6)
+                        for s in candidates
+                    ),
+                ),
+            )
+            max_def = max(self._deficit_ms[s.spec.model_id] for s in candidates)
+            if max_def <= 0.0:
+                shift = -max_def
+                for s in candidates:
+                    mid = s.spec.model_id
+                    cap = 2.0 * quantum * s.spec.gpu_time_weight
+                    self._deficit_ms[mid] = min(
+                        cap,
+                        self._deficit_ms[mid]
+                        + shift
+                        + quantum * s.spec.gpu_time_weight,
+                    )
+            ranked = sorted(
+                candidates,
+                key=lambda s: (
+                    self._deficit_ms[s.spec.model_id] / s.spec.gpu_time_weight
+                ),
+                reverse=True,
+            )
+            complementary = self._pick_complementary(ranked)
+            if (
+                complementary is not None
+                and self._deficit_ms[complementary.spec.model_id] > 0.0
+            ):
+                chosen = complementary
+            else:
+                chosen = ranked[0]
+            self._advance_rr_past(chosen.spec.model_id)
+            return chosen
+
+        complementary = self._pick_complementary(candidates)
+        chosen = complementary if complementary is not None else candidates[0]
+        self._advance_rr_past(chosen.spec.model_id)
+        return chosen
+
+    def _advance_rr_past(self, model_id: str) -> None:
+        idx = self._slot_order.index(model_id)
+        self._next_slot_index = (idx + 1) % len(self._slot_order)
 
     def _fill_pipeline(self) -> None:
         while len(self._in_flight) < self._pipeline_depth:
             slot = self._pick_next_slot()
             if slot is None:
                 return
+            # On a single serialized stream under gpu_time_drr, do not launch a
+            # negative-deficit slow slot ahead of an in-flight fast slot that
+            # still holds strictly higher normalized GPU-time credit.
+            if (
+                self._scheduling_policy == "gpu_time_drr"
+                and not self._worker.spatial_stats.enabled
+                and self._in_flight
+            ):
+                cand_mid = slot.spec.model_id
+                cand_score = self._deficit_ms[cand_mid] / slot.spec.gpu_time_weight
+                if cand_score < 0.0 and any(
+                    (self._deficit_ms[mid] / p.slot.spec.gpu_time_weight) > cand_score
+                    and p.slot.scheduler.has_requests()
+                    for mid, p in self._in_flight.items()
+                ):
+                    return
             self._launch_slot(slot)
+
+    def _has_peer_decoding(self, model_id: str) -> bool:
+        for other_id, pending in self._in_flight.items():
+            if other_id != model_id and not pending.is_prefill:
+                return True
+        for other_id, other_slot in self.slots.items():
+            if other_id == model_id:
+                continue
+            if any(
+                req.num_computed_tokens >= req.num_prompt_tokens
+                for req in other_slot.scheduler.running
+            ):
+                return True
+        return False
+
+    def _schedule_slot(self, model_id: str, scheduler: Scheduler) -> SchedulerOutput:
+        limit = self._peer_aware_chunk_tokens
+        if (
+            limit is None
+            or not scheduler.scheduler_config.enable_chunked_prefill
+            or not self._has_peer_decoding(model_id)
+        ):
+            return scheduler.schedule()
+
+        orig_budget = scheduler.max_num_scheduled_tokens
+        # Ensure atomic unchunked multimodal items can progress in a single
+        # schedule() call so finished/preempted cleanup events are never dropped.
+        min_atomic = _min_atomic_schedule_tokens(scheduler)
+        clamped = min(orig_budget, max(limit, min_atomic))
+        if clamped >= orig_budget:
+            return scheduler.schedule()
+        try:
+            scheduler.max_num_scheduled_tokens = clamped
+            return scheduler.schedule()
+        finally:
+            scheduler.max_num_scheduled_tokens = orig_budget
 
     def _launch_slot(self, slot: EngineModelSlot) -> None:
         model_id = slot.spec.model_id
@@ -419,7 +668,7 @@ class CoopEngineCore:
         pipelined = bool(self._in_flight)
         with use_slot_context(slot.spec, worker_slot.lane_id):
             schedule_start = monotonic()
-            scheduled = scheduler.schedule()
+            scheduled = self._schedule_slot(model_id, scheduler)
             schedule_ms = (monotonic() - schedule_start) * 1_000
             num_decode_reqs, num_prefill_tokens = _count_decode_and_prefill(
                 scheduler, scheduled
@@ -441,44 +690,123 @@ class CoopEngineCore:
             self._next_step_id += 1
             is_prefill = num_prefill_tokens > 0
             uses_graph = _step_may_replay_graph(scheduler, worker_slot, scheduled)
-            wait_for_stream = None
+            wait_for_streams = []
             if self._in_flight:
-                prev = self._in_flight[-1]
-                # Slots share the process-global CUDA/HIP Graph pool; never
-                # overlap two Graph replays concurrently across streams.
-                complementary = (
-                    prev.is_prefill != is_prefill
-                    and not (prev.uses_graph and uses_graph)
-                    and prev.scheduled.total_num_scheduled_tokens > 0
-                    and scheduled.total_num_scheduled_tokens > 0
+                overlapped_any = False
+                allow_all = (
+                    self._worker.spatial_stats.configured_mode == "concurrent"
+                    and self._worker.spatial_stats.enabled
                 )
-                if self._worker.spatial_stats.enabled and complementary:
+                for other in self._in_flight.values():
+                    # Shared global CUDA/HIP Graph pool forbids concurrent
+                    # Graph replays; per_slot isolated pools allow them.
+                    graph_conflict = (
+                        self._graph_pool_mode == "shared"
+                        and other.uses_graph
+                        and uses_graph
+                    )
+                    can_overlap = (
+                        self._worker.spatial_stats.enabled
+                        and not graph_conflict
+                        and other.scheduled.total_num_scheduled_tokens > 0
+                        and scheduled.total_num_scheduled_tokens > 0
+                        and (allow_all or other.is_prefill != is_prefill)
+                    )
+                    if can_overlap:
+                        overlapped_any = True
+                    else:
+                        other_stream = self._worker.slots[other.model_id].compute_stream
+                        if other_stream is not None:
+                            wait_for_streams.append(other_stream)
+                if overlapped_any and not wait_for_streams:
                     self._overlapped_steps += 1
                 else:
-                    wait_for_stream = self._worker.slots[prev.model_id].compute_stream
                     self._serialized_steps += 1
             raw_output = self._worker.launch_slot_step(
                 model_id,
                 scheduled,
                 telemetry=telemetry,
-                wait_for_stream=wait_for_stream,
+                wait_for_streams=wait_for_streams or None,
             )
-        self._in_flight.append(
-            _PendingSlotStep(
-                model_id,
-                slot,
-                scheduled,
-                raw_output,
-                len(cleaned),
-                is_prefill,
-                uses_graph,
+        expected_ms = (
+            self._ewma_prefill_ms[model_id]
+            if is_prefill
+            else self._ewma_decode_ms[model_id]
+        )
+        if self._scheduling_policy == "gpu_time_drr" and (
+            scheduled.total_num_scheduled_tokens > 0
+        ):
+            other_active = any(
+                other_id != model_id
+                and (
+                    other_id in self._in_flight_models
+                    or self.slots[other_id].scheduler.has_requests()
+                )
+                for other_id in self._slot_order
             )
+            if other_active:
+                self._deficit_ms[model_id] -= expected_ms
+            else:
+                self._deficit_ms[model_id] = 0.0
+        launch_order = self._next_launch_order
+        self._next_launch_order += 1
+        self._in_flight[model_id] = _PendingSlotStep(
+            model_id,
+            slot,
+            scheduled,
+            raw_output,
+            len(cleaned),
+            launch_order=launch_order,
+            is_prefill=is_prefill,
+            uses_graph=uses_graph,
         )
         self._in_flight_models.add(model_id)
 
-    def _finalize_oldest(self, outputs: list[CoopRequestOutput]) -> CoopStepResult:
-        pending = self._in_flight.popleft()
+    def _find_ready(self) -> _PendingSlotStep | None:
+        ready = [p for p in self._in_flight.values() if p.is_ready()]
+        if not ready:
+            return None
+        return min(ready, key=lambda p: p.launch_order)
+
+    def _pop_ready_or_wait(self) -> _PendingSlotStep:
+        pending = self._find_ready()
+        if pending is None:
+            entries = list(self._in_flight.values())
+            if len(entries) == 1 or not self._worker.spatial_stats.enabled:
+                target = min(entries, key=lambda p: p.launch_order)
+                event = (
+                    getattr(target.raw_output, "copy_event", None)
+                    if isinstance(target.raw_output, AsyncModelRunnerOutput)
+                    else None
+                )
+                if event is not None:
+                    event.synchronize()
+                    pending = self._find_ready() or target
+                else:
+                    pending = target
+            else:
+                has_events = all(
+                    isinstance(p.raw_output, AsyncModelRunnerOutput)
+                    and getattr(p.raw_output, "copy_event", None) is not None
+                    for p in entries
+                )
+                if has_events:
+                    # Poll non-blockingly with a 0.5 ms sleep so whichever
+                    # independent stream finishes first is harvested right away.
+                    while (pending := self._find_ready()) is None:
+                        sleep(0.0005)
+                else:
+                    pending = min(entries, key=lambda p: p.launch_order)
+        oldest_order = min(p.launch_order for p in self._in_flight.values())
+        if pending.launch_order > oldest_order:
+            self._out_of_order_completions += 1
+        del self._in_flight[pending.model_id]
         self._in_flight_models.remove(pending.model_id)
+        return pending
+
+    def _finalize_step(
+        self, pending: _PendingSlotStep, outputs: list[CoopRequestOutput]
+    ) -> CoopStepResult:
         worker_slot = self._worker.slots[pending.model_id]
         scheduler = pending.slot.scheduler
         raw_output = pending.raw_output

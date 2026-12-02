@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from threading import Lock, get_ident
@@ -85,7 +85,11 @@ class CoopMultiModelWorker:
         self._cleanup.callback(_runtime_lock.release)
         self.slots: dict[str, WorkerModelSlot] = {}
         self.ledger: GlobalMemoryLedger | None = None
-        self.spatial_stats = SpatialStats(configured_mode=config.spatial_mode)
+        self.graph_pool_mode = config.graph_pool_mode
+        self.spatial_stats = SpatialStats(
+            configured_mode=config.spatial_mode,
+            graph_pool_mode=config.graph_pool_mode,
+        )
         self._cache_layouts: dict[
             str, tuple[dict[str, KVCacheLayerConfig], list[KVCacheGroup]]
         ] = {}
@@ -168,24 +172,42 @@ class CoopMultiModelWorker:
         self._cleanup.callback(self.slots.clear)
         for lane_id, spec in enumerate(config.slots):
             stream = (
-                torch.Stream(device=self.device)
+                torch.Stream(device=self.device, priority=spec.stream_priority)
                 if use_per_slot_streams
                 else self._compute_stream
+            )
+            compilation = spec.vllm_config.compilation_config
+            uses_graphs = (
+                compilation.cudagraph_mode != CUDAGraphMode.NONE
+                or compilation.cudagraph_mm_encoder
+            )
+            graph_pool = (
+                current_platform.graph_pool_handle()
+                if config.graph_pool_mode == "per_slot" and uses_graphs
+                else None
             )
             with use_slot_context(spec, lane_id), stream:
                 set_random_seed(spec.vllm_config.model_config.seed)
                 runner = GPUModelRunner(spec.vllm_config, self.device)
-                if (
-                    spec.vllm_config.compilation_config.cudagraph_mode
-                    != CUDAGraphMode.NONE
-                ):
+                if compilation.cudagraph_mode != CUDAGraphMode.NONE:
                     runner.observability_config = replace(
                         runner.observability_config, cudagraph_metrics=True
                     )
-                slot = WorkerModelSlot(spec, lane_id, runner, compute_stream=stream)
+                slot = WorkerModelSlot(
+                    spec,
+                    lane_id,
+                    runner,
+                    compute_stream=stream,
+                    graph_pool=graph_pool,
+                )
                 self._cleanup.callback(_shutdown_slot, slot)
                 logger.info(
-                    "Loading Coop slot %r on workspace lane %d", spec.model_id, lane_id
+                    "Loading Coop slot %r on workspace lane %d "
+                    "(stream_priority=%d, graph_pool_mode=%s)",
+                    spec.model_id,
+                    lane_id,
+                    spec.stream_priority,
+                    config.graph_pool_mode,
                 )
                 runner.load_model()
                 self.slots[spec.model_id] = slot
@@ -327,8 +349,11 @@ class CoopMultiModelWorker:
         graph_slots = [
             slot
             for slot in self.slots.values()
-            if slot.spec.vllm_config.compilation_config.cudagraph_mode
-            != CUDAGraphMode.NONE
+            if (
+                slot.spec.vllm_config.compilation_config.cudagraph_mode
+                != CUDAGraphMode.NONE
+                or slot.spec.vllm_config.compilation_config.cudagraph_mm_encoder
+            )
         ]
         if graph_slots:
             self._cleanup.callback(self._release_slot_graphs, graph_slots)
@@ -339,12 +364,16 @@ class CoopMultiModelWorker:
     def _configure_spatial(self, config: CoopConfig) -> None:
         if config.spatial_mode == "off" or len(self.slots) < 2:
             self.spatial_stats = SpatialStats(
-                configured_mode=config.spatial_mode, enabled=False
+                configured_mode=config.spatial_mode,
+                enabled=False,
+                graph_pool_mode=config.graph_pool_mode,
             )
             return
-        if config.spatial_mode == "complementary":
+        if config.spatial_mode in ("complementary", "concurrent"):
             self.spatial_stats = SpatialStats(
-                configured_mode="complementary", enabled=True
+                configured_mode=config.spatial_mode,
+                enabled=True,
+                graph_pool_mode=config.graph_pool_mode,
             )
             return
         serial_ms, concurrent_ms = self._probe_spatial_coexecution()
@@ -353,6 +382,7 @@ class CoopMultiModelWorker:
         self.spatial_stats = SpatialStats(
             configured_mode="auto",
             enabled=enabled,
+            graph_pool_mode=config.graph_pool_mode,
             probe_serial_ms=serial_ms,
             probe_concurrent_ms=concurrent_ms,
             probe_speedup=speedup,
@@ -376,6 +406,16 @@ class CoopMultiModelWorker:
             stream_d = self._slot_stream(decode_slot)
             prefill_tokens = min(256, prefill_slot.model_runner.max_num_tokens)
             decode_tokens = 1
+            # On a shared global Graph pool, _dummy_run(prefill_tokens) would
+            # dispatch a 1-token-per-req Decode Graph if prefill_tokens <=
+            # max_num_reqs; refuse concurrent probing in that case.
+            if (
+                self.graph_pool_mode == "shared"
+                and prefill_slot.graph_captured
+                and decode_slot.graph_captured
+                and prefill_tokens <= prefill_slot.model_runner.max_num_reqs
+            ):
+                return 1.0, 1.0
 
             def run_pair(*, concurrent: bool) -> float:
                 start = torch.Event(device=self.device, enable_timing=True)
@@ -421,7 +461,11 @@ class CoopMultiModelWorker:
         runner = slot.model_runner
         manager = runner.cudagraph_manager
         assert manager is not None
-        if not manager.needs_capture():
+        capture_encoder = (
+            runner.model_state.supports_mm_inputs
+            and runner.model_state.encoder_runner.has_cudagraph()
+        )
+        if not manager.needs_capture() and not capture_encoder:
             raise ValueError(f"Coop slot {model_id!r} has no CUDA Graphs to capture")
 
         with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
@@ -429,7 +473,7 @@ class CoopMultiModelWorker:
             start = perf_counter()
             slot.graph_capture_bytes = runner.capture_model(lock_current_lane_only=True)
             slot.graph_capture_seconds = perf_counter() - start
-            slot.graph_captured = True
+            slot.graph_captured = bool(manager.graphs)
             decode_reqs = [
                 desc.num_reqs if desc.num_reqs is not None else desc.num_tokens
                 for desc in manager.graphs
@@ -440,7 +484,9 @@ class CoopMultiModelWorker:
             )
             assert is_workspace_lane_locked(slot.lane_id)
             assert all(
-                sibling.graph_captured or not is_workspace_lane_locked(sibling.lane_id)
+                sibling.graph_captured
+                or sibling.spec.vllm_config.compilation_config.cudagraph_mm_encoder
+                or not is_workspace_lane_locked(sibling.lane_id)
                 for sibling in self.slots.values()
             )
             self._check_memory_limit(f"capture {model_id!r}", limit)
@@ -464,6 +510,7 @@ class CoopMultiModelWorker:
         if slot.last_step_end_event is not None:
             slot.last_step_end_event.synchronize()
         with use_slot_context(slot.spec, slot.lane_id), self._slot_stream(slot):
+            slot.model_runner.reset_encoder_cache()
             if (cache := slot.model_runner.extensible_kv_cache) is not None:
                 cache.commit(0, shrink=True)
                 cache.warmup_committable_blocks = 0
@@ -587,6 +634,7 @@ class CoopMultiModelWorker:
             cache,
             extensible=committed_blocks is not None,
             shrinkable=committed_blocks is not None,
+            graph_pool=slot.graph_pool,
         )
         if cache.needs_kv_cache_zeroing:
             runner._init_kv_zero_meta()
@@ -661,6 +709,7 @@ class CoopMultiModelWorker:
         *,
         telemetry: StepTelemetry | None = None,
         wait_for_stream: torch.Stream | None = None,
+        wait_for_streams: Sequence[torch.Stream] | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         """Launch a scheduled step asynchronously in its slot context and stream."""
         slot = self.slots[model_id]
@@ -668,6 +717,10 @@ class CoopMultiModelWorker:
         stream = self._slot_stream(slot)
         if wait_for_stream is not None and wait_for_stream is not stream:
             stream.wait_stream(wait_for_stream)
+        if wait_for_streams:
+            for other in wait_for_streams:
+                if other is not stream:
+                    stream.wait_stream(other)
         timing = (
             self.step_timer.measure(telemetry)
             if telemetry is not None

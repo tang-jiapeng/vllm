@@ -313,3 +313,63 @@ def test_coop_spatial_serializes_one_token_prefill_tail_graph(tiny_graph_model):
     # Only the 8-token eager prefill chunk overlaps slot "a"'s decode; the
     # 1-token Graph-eligible tail must be serialized.
     assert comp_stats.overlapped_steps == 1
+
+
+def test_coop_per_slot_graph_pool_and_gpu_time_drr_parity(tiny_graph_model):
+    params = SamplingParams(temperature=0, max_tokens=5, ignore_eos=True)
+    long_prompt = [2, 3, 4, 5] * 4
+
+    def run(pool_mode: str, policy: str, spatial_mode: str):
+        config = CoopConfig(
+            slots=(
+                SlotSpec(
+                    "a",
+                    _make_slot_config(tiny_graph_model, graph=True),
+                    max_queued_reqs=2,
+                    static_cache_fraction=0.05,
+                    gpu_time_weight=1.0,
+                    stream_priority=-1,
+                ),
+                SlotSpec(
+                    "b",
+                    _make_slot_config(tiny_graph_model, graph=True),
+                    max_queued_reqs=2,
+                    static_cache_fraction=0.05,
+                    gpu_time_weight=1.0,
+                    stream_priority=0,
+                ),
+            ),
+            device_soft_limit_bytes=2 << 30,
+            safety_margin_bytes=128 << 20,
+            async_pipeline=True,
+            scheduling_policy=policy,  # type: ignore[arg-type]
+            graph_pool_mode=pool_mode,  # type: ignore[arg-type]
+            spatial_mode=spatial_mode,  # type: ignore[arg-type]
+            peer_aware_chunk_tokens=8,
+        )
+        with CoopOfflineRunner(config) as runner:
+            worker = runner._engine._worker
+            pool_a = worker.slots["a"].graph_pool
+            pool_b = worker.slots["b"].graph_pool
+            if pool_mode == "per_slot":
+                assert pool_a is not None and pool_b is not None
+                assert pool_a != pool_b
+                mgr_a = worker.slots["a"].model_runner.cudagraph_manager
+                mgr_b = worker.slots["b"].model_runner.cudagraph_manager
+                assert mgr_a is not None and mgr_a.pool == pool_a
+                assert mgr_b is not None and mgr_b.pool == pool_b
+            runner.add_request("a", "r1", [2, 3], params)
+            runner.add_request("b", "r1", long_prompt, params)
+            outputs = runner.run_until_complete()
+            stats = runner.spatial_stats()
+        tokens = {
+            item.model_id: list(item.output.outputs[0].token_ids) for item in outputs
+        }
+        return tokens, stats
+
+    base_tokens, _ = run("shared", "round_robin", "off")
+    per_slot_tokens, stats = run("per_slot", "gpu_time_drr", "concurrent")
+    assert per_slot_tokens == base_tokens
+    assert stats.graph_pool_mode == "per_slot"
+    assert stats.enabled is True
+    assert stats.overlapped_steps >= 1
