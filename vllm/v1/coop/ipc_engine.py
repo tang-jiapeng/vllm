@@ -180,7 +180,13 @@ def _coop_engine_core_proc(
     config_path: str, cmd_addr: str, out_addr: str
 ) -> None:
     """Dedicated GPU child process running `CoopEngineCore` over ZMQ IPC."""
-    from vllm.v1.coop.serving import load_coop_config
+    from vllm.v1.coop.serving import (
+        _configure_rocm_hw_queues_from_file,
+        load_coop_config,
+    )
+
+    # Raise GPU_MAX_HW_QUEUES before load_coop_config / HIP context init.
+    _configure_rocm_hw_queues_from_file(config_path)
 
     ctx = zmq.Context()
     cmd_sock = ctx.socket(zmq.PULL)
@@ -310,7 +316,9 @@ def _coop_engine_core_proc(
                     _send(_StepsEvent(entries=entries))
                 elif cmd_q.empty():
                     wait_s = (
-                        0.05 if engine.has_event_waiters_for_all_in_flight() else 0.0005
+                        0.05
+                        if engine.has_event_waiters_for_all_in_flight()
+                        else 0.00015
                     )
                     wakeup.wait(timeout=wait_s)
             elif cmd_q.empty():

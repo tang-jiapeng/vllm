@@ -656,6 +656,25 @@ def build_coop_app(
     return app
 
 
+def _configure_rocm_hw_queues_from_file(config_path: str | Path) -> None:
+    """Set GPU_MAX_HW_QUEUES before load_coop_config() touches HIP."""
+    from vllm.v1.coop.worker import configure_rocm_hw_queues
+
+    p = Path(config_path)
+    try:
+        raw = (
+            json.loads(p.read_text())
+            if p.suffix.lower() == ".json"
+            else yaml.safe_load(p.read_text())
+        )
+    except Exception:
+        return
+    if isinstance(raw, dict) and isinstance(raw.get("slots"), list):
+        num_slots = len(raw["slots"])
+        if num_slots > 1 and raw.get("spatial_mode", "off") not in ("off", False):
+            configure_rocm_hw_queues(num_slots)
+
+
 def serve_coop_config(
     config_path: str | Path,
     *,
@@ -672,6 +691,7 @@ def serve_coop_config(
     """Load a Coop config file and launch its OpenAI-compatible HTTP server."""
     import uvicorn
 
+    _configure_rocm_hw_queues_from_file(config_path)
     config = load_coop_config(config_path)
     engine: Any
     if use_ipc:

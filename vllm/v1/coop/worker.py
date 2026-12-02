@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
@@ -63,6 +64,27 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
 
 logger = init_logger(__name__)
+
+
+def configure_rocm_hw_queues(num_slots: int) -> None:
+    """Raise ROCm GPU_MAX_HW_QUEUES before HIP context init to avoid aliasing.
+
+    Each GPUModelRunner creates 3 auxiliary streams in addition to its slot's
+    compute_stream (4 streams/slot). Under ROCm's default GPU_MAX_HW_QUEUES=4,
+    slot 1's compute_stream collides modulo-4 onto the exact same hardware AQL
+    queue as slot 0's compute_stream, serializing concurrent HIP Graphs.
+    """
+    if not current_platform.is_rocm() or num_slots <= 1:
+        return
+    min_queues = max(8, 4 * num_slots + 2)
+    existing = os.environ.get("GPU_MAX_HW_QUEUES")
+    if existing is None:
+        os.environ["GPU_MAX_HW_QUEUES"] = str(min_queues)
+        logger.info(
+            "Coop set GPU_MAX_HW_QUEUES=%d for %d co-resident slots on ROCm",
+            min_queues,
+            num_slots,
+        )
 _runtime_lock = Lock()
 
 
@@ -129,6 +151,8 @@ class CoopMultiModelWorker:
 
         if not current_platform.is_cuda_alike():
             raise RuntimeError("Coop requires a CUDA or ROCm platform")
+        if config.spatial_mode != "off" and len(config.slots) > 1:
+            configure_rocm_hw_queues(len(config.slots))
 
         first = config.slots[0].vllm_config
         assigned = first.parallel_config.assigned_physical_gpu_ids
@@ -196,12 +220,25 @@ class CoopMultiModelWorker:
 
         use_per_slot_streams = config.spatial_mode != "off" and len(config.slots) > 1
         self._cleanup.callback(self.slots.clear)
-        for lane_id, spec in enumerate(config.slots):
-            stream = (
+        # Pre-allocate and bind all slot compute streams contiguously BEFORE any
+        # GPUModelRunner creates auxiliary streams (output_copy_stream, etc.) so
+        # compute streams land on distinct ROCm hardware AQL queues even if
+        # GPU_MAX_HW_QUEUES was already fixed to 4 before Coop startup.
+        if use_per_slot_streams:
+            slot_streams = [
                 torch.Stream(device=self.device, priority=spec.stream_priority)
-                if use_per_slot_streams
-                else self._compute_stream
-            )
+                for spec in config.slots
+            ]
+            if current_platform.is_rocm():
+                bind_buf = torch.empty(1, dtype=torch.uint8, device=self.device)
+                for stream in slot_streams:
+                    with stream:
+                        bind_buf.zero_()
+                del bind_buf
+        else:
+            slot_streams = [self._compute_stream for _ in config.slots]
+
+        for lane_id, (spec, stream) in enumerate(zip(config.slots, slot_streams)):
             compilation = spec.vllm_config.compilation_config
             uses_graphs = (
                 compilation.cudagraph_mode != CUDAGraphMode.NONE
@@ -433,11 +470,18 @@ class CoopMultiModelWorker:
         torch.accelerator.reset_peak_memory_stats(self.device)
         for model_id, slot in self.slots.items():
             with use_slot_context(slot.spec, slot.lane_id):
-                # Under VMM, commit only min_committed_blocks before warmup and
-                # single-pass Graph capture; expand to final working-set/budget
-                # right after Graph capture when exact Graph memory is known.
+                # Under VMM, commit min_committed_blocks + 2 (still inside the
+                # initial chunk) so V2 mixed prefill+decode warmup has > required
+                # blocks before single-pass Graph capture; expand to final
+                # working-set/budget right after Graph capture.
+                assert slot.kv_cache_config is not None
                 pre_capture_blocks = (
-                    slot.memory.min_committed_blocks if vmm_active else None
+                    min(
+                        slot.kv_cache_config.num_blocks,
+                        slot.memory.min_committed_blocks + 2,
+                    )
+                    if vmm_active
+                    else None
                 )
                 self._allocate_slot_cache(
                     slot,
@@ -1114,9 +1158,17 @@ class CoopMultiModelWorker:
                 elif isinstance(output, ModelRunnerOutput):
                     set_graph_stats(output.cudagraph_stats)
             if slot.memory.backend != "static":
-                if slot.last_step_end_event is None:
-                    slot.last_step_end_event = torch.Event(device=self.device)
-                slot.last_step_end_event.record()
+                copy_ev = (
+                    getattr(output, "copy_event", None)
+                    if isinstance(output, AsyncOutput)
+                    else None
+                )
+                if copy_ev is not None:
+                    slot.last_step_end_event = copy_ev
+                else:
+                    if slot.last_step_end_event is None:
+                        slot.last_step_end_event = torch.Event(device=self.device)
+                    slot.last_step_end_event.record()
         assert isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput))
         return output
 

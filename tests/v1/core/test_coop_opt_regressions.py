@@ -306,3 +306,19 @@ def test_ipc_coop_engine_msgpack_cancel_stats_and_watchdog(tiny_llama_dir: Path)
                 await asyncio.wait_for(engine.spatial_stats(), timeout=5.0)
 
     asyncio.run(_run())
+
+
+def test_rocm_hw_queue_configuration_and_contiguous_stream_binding(monkeypatch):
+    """Verify ROCm HWQ modulo-4 collision mitigation."""
+    from vllm.v1.coop.worker import configure_rocm_hw_queues
+
+    monkeypatch.delenv("GPU_MAX_HW_QUEUES", raising=False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    configure_rocm_hw_queues(2)
+    assert int(os.environ["GPU_MAX_HW_QUEUES"]) >= 10
+
+    # Existing user override must be preserved.
+    monkeypatch.setenv("GPU_MAX_HW_QUEUES", "16")
+    configure_rocm_hw_queues(2)
+    assert os.environ["GPU_MAX_HW_QUEUES"] == "16"
+

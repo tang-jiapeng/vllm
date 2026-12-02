@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
 from queue import Empty, Queue
 from threading import Event, Lock, Thread, get_ident
-from time import monotonic
+from time import monotonic, sleep
 from traceback import clear_frames
 from typing import Any
 
@@ -17,6 +17,7 @@ from msgspec.structs import replace
 
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.coop.config import CoopConfig
@@ -333,6 +334,15 @@ class CoopEngineCore:
             self._cleanup.callback(self._worker.close)
             self._cleanup.callback(self.slots.clear)
             self._cleanup.callback(self._shutdown_schedulers)
+            # On ROCm multi-stream spatial mode, concurrent hipEventSynchronize
+            # calls from background waiter threads contend on rocclr's internal
+            # queue/host-wait lock and serialize independent streams. Use
+            # non-blocking event.query() polling in that mode instead.
+            use_waiter_threads = not (
+                current_platform.is_rocm()
+                and config.spatial_mode != "off"
+                and len(self._slot_order) > 1
+            )
             for worker_slot in self._worker.slots.values():
                 scheduler, gate, manager, block_hasher = self._build_scheduler(
                     worker_slot
@@ -345,9 +355,10 @@ class CoopEngineCore:
                     structured_output_manager=manager,
                     block_hasher=block_hasher,
                 )
-                self._waiters[mid] = _SlotCompletionWaiter(
-                    mid, self._ready_queue, self._wakeup
-                )
+                if use_waiter_threads:
+                    self._waiters[mid] = _SlotCompletionWaiter(
+                        mid, self._ready_queue, self._wakeup
+                    )
             self._cleanup.callback(self._close_waiters)
             if config.elastic_mode != "static":
                 self._memory_controller = VMMKVPoolController(
@@ -1099,6 +1110,11 @@ class CoopEngineCore:
                 while (pending := self._find_ready()) is None:
                     _, order = self._ready_queue.get()
                     self._ready_orders.add(order)
+            elif len(heads) > 1 and self._worker.spatial_stats.enabled:
+                # Non-blocking multi-stream poll (avoids ROCm blocking sync
+                # lock contention while harvesting whichever stream finishes first).
+                while (pending := self._find_ready()) is None:
+                    sleep(0.00015)
             else:
                 target = min(heads, key=lambda p: p.launch_order)
                 event = (

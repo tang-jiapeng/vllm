@@ -491,12 +491,12 @@ class AsyncCoopEngine:
                         self._output_queue.put(_StepsOutputItem(raw_steps))
                     elif not self._stop.is_set() and self._commands.empty():
                         # Woken immediately by per-slot copy_event waiters or new
-                        # commands; fall back to 0.5ms only for mock outputs
-                        # without a copy_event.
+                        # commands; use 150us non-blocking poll when waiters are
+                        # disabled (e.g. ROCm multi-stream spatial mode).
                         wait_s = (
                             0.05
                             if runner.has_event_waiters_for_all_in_flight()
-                            else 0.0005
+                            else 0.00015
                         )
                         self._wakeup.wait(timeout=wait_s)
                 elif not self._stop.is_set() and self._commands.empty():
