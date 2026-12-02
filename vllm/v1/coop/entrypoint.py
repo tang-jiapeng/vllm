@@ -264,11 +264,31 @@ class CoopOfflineRunner:
             self._close_after_error(error)
             raise
 
+    def has_event_waiters_for_all_in_flight(self) -> bool:
+        """Return whether all in-flight GPU steps will signal wakeup via waiters."""
+        return self._engine.has_event_waiters_for_all_in_flight()
+
+    def set_wakeup_event(self, wakeup: Any) -> None:
+        """Bind an external owner wakeup event to engine completion waiters."""
+        self._engine.set_wakeup_event(wakeup)
+
     def poll_step(self) -> list[CoopOutput]:
         """Advance runnable slots and harvest one ready step without blocking."""
         self._engine.check_running()
         try:
             return self._process_step(self._engine.poll_step(), final_only=False)
+        except BaseException as error:
+            self._close_after_error(error)
+            raise
+
+    def poll_steps(self) -> list[CoopOutput]:
+        """Advance runnable slots, harvest all ready steps, and refill GPU."""
+        self._engine.check_running()
+        try:
+            outputs: list[CoopOutput] = []
+            for step in self._engine.poll_steps():
+                outputs.extend(self._process_step(step, final_only=False))
+            return outputs
         except BaseException as error:
             self._close_after_error(error)
             raise

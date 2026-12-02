@@ -517,3 +517,47 @@ def test_coop_worker_preserves_an_existing_workspace(make_config, monkeypatch):
         assert current_workspace_manager() is workspace
     finally:
         reset_workspace_manager()
+
+
+def test_slot_completion_waiter_wakes_out_of_order_and_closes_cleanly():
+    from queue import Queue
+    from threading import Event
+
+    from vllm.v1.coop.engine_core import _SlotCompletionWaiter
+
+    class _GateEvent:
+        def __init__(self) -> None:
+            self._gate = Event()
+
+        def release(self) -> None:
+            self._gate.set()
+
+        def synchronize(self) -> None:
+            self._gate.wait(timeout=5.0)
+
+    ready_q: Queue[tuple[str, int]] = Queue()
+    wakeup = Event()
+    wa = _SlotCompletionWaiter("a", ready_q, wakeup)
+    wb = _SlotCompletionWaiter("b", ready_q, wakeup)
+    try:
+        ev_a = _GateEvent()
+        ev_b = _GateEvent()
+        wa.submit(0, ev_a)
+        wb.submit(1, ev_b)
+        assert not wakeup.is_set()
+
+        # Slot B finishes before Slot A -> wakes immediately out-of-order.
+        ev_b.release()
+        assert wakeup.wait(timeout=2.0)
+        assert ready_q.get(timeout=2.0) == ("b", 1)
+
+        wakeup.clear()
+        ev_a.release()
+        assert wakeup.wait(timeout=2.0)
+        assert ready_q.get(timeout=2.0) == ("a", 0)
+    finally:
+        wa.close()
+        wb.close()
+        assert not wa._thread.is_alive()
+        assert not wb._thread.is_alive()
+

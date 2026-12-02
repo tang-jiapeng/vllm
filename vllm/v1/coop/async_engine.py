@@ -288,6 +288,7 @@ class AsyncCoopEngine:
         owned_renderers: list[Any] = []
         try:
             runner = CoopOfflineRunner(self._config, own_renderers=False)
+            runner.set_wakeup_event(self._wakeup)
             owned_renderers = list(runner._external_renderers)
             self._runner = runner
             renderers = {
@@ -308,11 +309,19 @@ class AsyncCoopEngine:
                 self._wakeup.clear()
                 self._drain_commands(runner)
                 if runner.has_unfinished_requests():
-                    outputs = runner.poll_step()
+                    outputs = runner.poll_steps()
                     if outputs:
                         self._dispatch_outputs(outputs)
                     elif not self._stop.is_set() and self._commands.empty():
-                        self._wakeup.wait(timeout=0.0005)
+                        # Woken immediately by per-slot copy_event waiters or new
+                        # commands; fall back to 0.5ms only for mock outputs
+                        # without a copy_event.
+                        wait_s = (
+                            0.05
+                            if runner.has_event_waiters_for_all_in_flight()
+                            else 0.0005
+                        )
+                        self._wakeup.wait(timeout=wait_s)
                 elif not self._stop.is_set() and self._commands.empty():
                     runner.maintain_idle()
                     self._wakeup.wait(timeout=0.05)
