@@ -700,8 +700,11 @@ def main() -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--coop-ipc", action="store_true", default=False)
     args = parser.parse_args()
-    serve_coop_config(args.config, host=args.host, port=args.port)
+    serve_coop_config(
+        args.config, host=args.host, port=args.port, use_ipc=args.coop_ipc
+    )
 
 
 if __name__ == "__main__":

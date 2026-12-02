@@ -57,6 +57,9 @@ class ServeSubcommand(CLISubcommand):
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
 
+        if getattr(args, "coop_ipc", False) and not getattr(args, "coop_config", None):
+            raise ValueError("--coop-ipc requires --coop-config")
+
         if getattr(args, "coop_config", None):
             from vllm.v1.coop.serving import serve_coop_config
 

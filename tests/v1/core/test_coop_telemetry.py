@@ -159,7 +159,14 @@ def test_async_step_timer_o1_poll_and_event_release(monkeypatch):
         assert len(polled) == 1
     # Each step's end event was queried exactly once (O(1) per poll, not O(N)).
     assert query_calls == 200
-    assert timer._unpolled == []
+    assert len(timer._unpolled) == 0
     # Events were released immediately upon polling rather than pinned in _pending.
     assert all(entry.start is None and entry.end is None for entry in timer._pending)
+
+    # Even if never polled, _unpolled stays strictly bounded by max_pending_steps.
+    for idx in range(200, 400):
+        with timer.measure(_make_step(idx)):
+            pass
+    assert len(timer._unpolled) <= 64
+
 

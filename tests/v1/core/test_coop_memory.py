@@ -65,8 +65,17 @@ def test_global_memory_ledger_reserve_grant_shrink_and_release():
 
 
 def test_align_capacity_for_non_compact_lhbnc(monkeypatch):
-    from types import SimpleNamespace
-
+    from vllm.config import (
+        CacheConfig,
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
+        DeviceConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        VllmConfig,
+    )
+    from vllm.v1.coop.config import SlotSpec
     from vllm.v1.coop.kv_cache import _align_capacity_for_non_compact
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
@@ -98,7 +107,18 @@ def test_align_capacity_for_non_compact_lhbnc(monkeypatch):
         return cfg, cfg
 
     monkeypatch.setattr("vllm.v1.coop.kv_cache.plan_slot_kv_cache", fake_plan)
-    spec = SimpleNamespace(model_id="qwen3-vl-4b")
+    vllm_cfg = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        cache_config=CacheConfig(enable_prefix_caching=False),
+        parallel_config=ParallelConfig(distributed_executor_backend="uni"),
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+        ),
+        scheduler_config=SchedulerConfig.default_factory(
+            max_model_len=64, async_scheduling=False
+        ),
+    )
+    spec = SlotSpec("qwen3-vl-4b", vllm_cfg)
 
     # 300 blocks -> rounds down to 256 (2 * 128) so every segment aligns to 2 MiB.
     w_cfg, s_cfg = _align_capacity_for_non_compact(

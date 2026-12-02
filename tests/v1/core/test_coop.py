@@ -585,4 +585,42 @@ def test_coop_accepts_async_scheduling(make_config):
     assert coop.vmm_chunk_bytes == 16 << 20
 
 
+def test_coop_clone_completion_output_preserves_all_fields():
+    from vllm.outputs import CompletionOutput
+    from vllm.v1.coop.entrypoint import clone_completion_output
+
+    orig = CompletionOutput(
+        index=0,
+        text="hello",
+        token_ids=[1, 2],
+        cumulative_logprob=-0.5,
+        logprobs=[{1: None}],  # type: ignore[list-item]
+        finish_reason=None,
+        weight_versions={"base": "v1"},
+    )
+    cloned = clone_completion_output(orig)
+    assert cloned is not orig
+    assert cloned.token_ids == [1, 2]
+    assert cloned.token_ids is not orig.token_ids
+    assert cloned.logprobs is not orig.logprobs
+    assert cloned.weight_versions == {"base": "v1"}
+    orig.token_ids.append(3)
+    assert cloned.token_ids == [1, 2]
+
+
+def test_coop_ipc_cli_flag_requires_coop_config():
+    import argparse
+
+    from vllm.entrypoints.cli.serve import ServeSubcommand
+
+    args = argparse.Namespace(
+        model_tag=None,
+        coop_config=None,
+        coop_ipc=True,
+    )
+    with pytest.raises(ValueError, match="--coop-ipc requires --coop-config"):
+        ServeSubcommand.cmd(args)
+
+
+
 

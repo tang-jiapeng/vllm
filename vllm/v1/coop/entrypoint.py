@@ -90,6 +90,24 @@ def render_slot_chat(
     return "\n".join(lines)
 
 
+def clone_completion_output(choice: CompletionOutput) -> CompletionOutput:
+    """Shallow-copy a CompletionOutput and its mutable per-step lists."""
+    cloned = copy(choice)
+    cloned.token_ids = list(choice.token_ids)
+    if choice.logprobs is not None:
+        cloned.logprobs = list(choice.logprobs)
+    return cloned
+
+
+def is_unrendered_multimodal_prompt(prompt: Any) -> bool:
+    """Return whether `prompt` requires multimodal processor access during prep."""
+    if not isinstance(prompt, dict):
+        return False
+    if prompt.get("type") in ("token", "multimodal", "embeds"):
+        return False
+    return bool(prompt.get("multi_modal_data"))
+
+
 def prepare_slot_request(
     processor: InputProcessor,
     request_id: str,
@@ -421,19 +439,7 @@ class CoopOfflineRunner:
                     # Nonterminal cumulative outputs share live token/logprob lists.
                     cloned = copy(output)
                     cloned.outputs = [
-                        CompletionOutput(
-                            index=c.index,
-                            text=c.text,
-                            token_ids=list(c.token_ids),
-                            cumulative_logprob=c.cumulative_logprob,
-                            logprobs=list(c.logprobs)
-                            if c.logprobs is not None
-                            else None,
-                            finish_reason=c.finish_reason,
-                            stop_reason=c.stop_reason,
-                            lora_request=c.lora_request,
-                        )
-                        for c in output.outputs
+                        clone_completion_output(c) for c in output.outputs
                     ]
                     outputs.append(CoopOutput(handle, cloned))
         return outputs, aborts

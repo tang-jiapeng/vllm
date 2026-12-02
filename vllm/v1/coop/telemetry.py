@@ -68,8 +68,9 @@ class AsyncStepTimer:
     def __init__(self, device: torch.device, max_pending_steps: int = 1024) -> None:
         self._device = device
         self._pending: deque[_PendingTiming] = deque(maxlen=max_pending_steps)
-        # Track only entries not yet polled so poll_completed_gpu_ms() is O(in-flight).
-        self._unpolled: list[_PendingTiming] = []
+        # Track only entries not yet polled so poll_completed_gpu_ms() is
+        # O(in-flight) and stays strictly bounded even if never polled.
+        self._unpolled: deque[_PendingTiming] = deque(maxlen=max_pending_steps)
 
     def _record_event(self) -> torch.Event | None:
         try:
@@ -135,7 +136,7 @@ class AsyncStepTimer:
         if not self._unpolled:
             return []
         completed: list[StepTelemetry] = []
-        still_unpolled: list[_PendingTiming] = []
+        still_unpolled: deque[_PendingTiming] = deque(maxlen=self._unpolled.maxlen)
         for entry in self._unpolled:
             if entry.polled:
                 continue
@@ -214,7 +215,10 @@ class AsyncStepTimer:
             ready.append(step)
             self._pending.popleft()
         if self._unpolled:
-            self._unpolled = [e for e in self._unpolled if not e.polled]
+            self._unpolled = deque(
+                (e for e in self._unpolled if not e.polled),
+                maxlen=self._unpolled.maxlen,
+            )
         return ready
 
     def clear(self) -> None:

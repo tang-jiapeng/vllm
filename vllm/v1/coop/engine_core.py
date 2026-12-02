@@ -206,7 +206,10 @@ def _min_atomic_schedule_tokens(scheduler: Scheduler) -> int:
 def _slot_next_is_prefill(slot: EngineModelSlot) -> bool:
     """Estimate whether the slot's next scheduled step will run prefill."""
     scheduler = slot.scheduler
-    if scheduler.waiting:
+    if (
+        scheduler.waiting
+        and len(scheduler.running) < scheduler.max_num_running_reqs
+    ):
         return True
     return any(
         req.num_computed_tokens < req.num_prompt_tokens for req in scheduler.running
@@ -287,9 +290,16 @@ class CoopEngineCore:
             else 1
         )
         self._max_concurrent_prefills = config.max_concurrent_prefills
+        self._active_headroom_blocks = config.active_shrink_headroom_blocks
+        # When async_pipeline=False with multiple slots (_pipeline_depth=1),
+        # keep per-slot depth at 1 so one slot cannot monopolize the single slot
+        # quota and starve peer slots under AsyncScheduler.
+        allow_depth2 = config.async_pipeline or len(self._slot_order) == 1
         self._slot_max_depth: dict[str, int] = {
             slot.model_id: (
-                2 if slot.vllm_config.scheduler_config.async_scheduling else 1
+                2
+                if allow_depth2 and slot.vllm_config.scheduler_config.async_scheduling
+                else 1
             )
             for slot in config.slots
         }
@@ -318,7 +328,8 @@ class CoopEngineCore:
         self._memory_controller: VMMKVPoolController | None = None
         try:
             self._worker = CoopMultiModelWorker(config)
-            self._cleanup.callback(self._close_waiters)
+            # ExitStack runs callbacks LIFO: register _worker.close first so
+            # _close_waiters and _shutdown_schedulers finish BEFORE GPU teardown.
             self._cleanup.callback(self._worker.close)
             self._cleanup.callback(self.slots.clear)
             self._cleanup.callback(self._shutdown_schedulers)
@@ -337,6 +348,7 @@ class CoopEngineCore:
                 self._waiters[mid] = _SlotCompletionWaiter(
                     mid, self._ready_queue, self._wakeup
                 )
+            self._cleanup.callback(self._close_waiters)
             if config.elastic_mode != "static":
                 self._memory_controller = VMMKVPoolController(
                     self._worker,
@@ -570,9 +582,19 @@ class CoopEngineCore:
     def _maybe_maintain(self, *, force: bool = False) -> None:
         if self._memory_controller is None:
             return
+        # Fast O(1) low-water check so steady-state decode under working_set
+        # triggers on-demand VMM growth before hitting scheduler preemption.
+        low_water = any(
+            s.committed_block_gate is not None
+            and (s.scheduler.running or s.scheduler.waiting)
+            and s.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+            <= self._active_headroom_blocks
+            for s in self.slots.values()
+        )
         now = monotonic()
         if (
             not force
+            and not low_water
             and not self._maintain_dirty
             and (now - self._last_maintain_monotonic) < 0.05
         ):
@@ -715,6 +737,20 @@ class CoopEngineCore:
         ordered: list[EngineModelSlot] = []
         n = len(self._slot_order)
         active_slots = len(self._in_flight_models)
+        # When N > _pipeline_depth and an idle runnable slot is waiting for a
+        # concurrency slot, let active slots drain from depth=1 -> 0 instead of
+        # indefinitely refilling to depth=2 and starving waiting peers.
+        has_waiting_idle_slot = (
+            n > self._pipeline_depth
+            and active_slots >= self._pipeline_depth
+            and any(
+                not self._slot_queues[mid]
+                and (not stalled or mid not in stalled)
+                and self.slots[mid].scheduler.has_requests()
+                and self.slots[mid].scheduler.should_schedule()
+                for mid in self._slot_order
+            )
+        )
         in_flight_prefills = (
             len({p.model_id for p in self._all_in_flight() if p.is_prefill})
             if self._max_concurrent_prefills is not None
@@ -727,6 +763,8 @@ class CoopEngineCore:
             q = self._slot_queues[model_id]
             if len(q) >= self._slot_max_depth[model_id]:
                 continue
+            if q and has_waiting_idle_slot:
+                continue
             if not q and active_slots >= self._pipeline_depth:
                 continue
             slot = self.slots[model_id]
@@ -736,7 +774,7 @@ class CoopEngineCore:
             # while still letting decode slots overlap freely.
             if (
                 self._max_concurrent_prefills is not None
-                and not q
+                and not any(p.is_prefill for p in q)
                 and in_flight_prefills >= self._max_concurrent_prefills
                 and _slot_next_is_prefill(slot)
             ):
@@ -909,11 +947,18 @@ class CoopEngineCore:
             cleaned = scheduled.finished_req_ids
             if scheduled.preempted_req_ids:
                 cleaned = cleaned | scheduled.preempted_req_ids
-            # Under AsyncScheduler, if all requests already hit placeholder
-            # limits and nothing needs runner cleanup, wait for the head step.
+            # Under AsyncScheduler, only skip a 0-token step if it carries no
+            # runner cleanup side effects (finished/preempted, encoder cache
+            # frees, block zeroing, or KV block copies).
+            has_side_effects = bool(
+                cleaned
+                or scheduled.free_encoder_mm_hashes
+                or getattr(scheduled, "new_block_ids_to_zero", None)
+                or getattr(scheduled, "kv_cache_block_copies", None)
+            )
             if (
                 scheduled.total_num_scheduled_tokens == 0
-                and not cleaned
+                and not has_side_effects
                 and self._slot_queues[model_id]
             ):
                 return False
@@ -1086,6 +1131,13 @@ class CoopEngineCore:
                 model_output = raw_output
         outputs.extend(self._apply_cancellations(exclude_models=self._in_flight_models))
         with use_slot_context(pending.slot.spec, worker_slot.lane_id):
+            # Apply cancellations targeting this slot immediately before
+            # update_from_output() even under AsyncScheduler(depth=2) where a
+            # subsequent step is already in flight.
+            slot_cancels = self._apply_cancellations(only_model=pending.model_id)
+            if slot_cancels:
+                outputs.extend(slot_cancels)
+                self._maintain_dirty = True
             self._flush_pending_aborts(pending.model_id)
             updated = scheduler.update_from_output(pending.scheduled, model_output)
             for batch in updated.values():
@@ -1130,7 +1182,10 @@ class CoopEngineCore:
             yield result
 
     def _apply_cancellations(
-        self, *, exclude_models: set[str] | None = None
+        self,
+        *,
+        exclude_models: set[str] | None = None,
+        only_model: str | None = None,
     ) -> list[CoopRequestOutput]:
         excluded = exclude_models or set()
         by_model: dict[str, list[str]] = defaultdict(list)
@@ -1138,8 +1193,14 @@ class CoopEngineCore:
             deferred: set[str] = set()
             for internal_id in self._pending_cancellations:
                 handle = self._requests.get(internal_id)
-                assert handle is not None
-                if handle.model_id in excluded:
+                if handle is None:
+                    continue
+                if only_model is not None:
+                    if handle.model_id == only_model:
+                        by_model[handle.model_id].append(internal_id)
+                    else:
+                        deferred.add(internal_id)
+                elif handle.model_id in excluded:
                     deferred.add(internal_id)
                 else:
                     by_model[handle.model_id].append(internal_id)
@@ -1151,7 +1212,8 @@ class CoopEngineCore:
             )
             for request in finished:
                 handle = self._retire(request.request_id)
-                assert handle is not None
+                if handle is None:
+                    continue
                 output = EngineCoreOutput(
                     request.request_id, [], finish_reason=FinishReason.ABORT
                 )

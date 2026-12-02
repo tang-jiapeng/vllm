@@ -23,6 +23,7 @@ from vllm.v1.coop.engine_core import CoopStepResult
 from vllm.v1.coop.entrypoint import (
     CoopOfflineRunner,
     CoopOutput,
+    is_unrendered_multimodal_prompt,
     prepare_slot_request,
     render_slot_chat,
 )
@@ -300,10 +301,13 @@ class AsyncCoopEngine:
             processor = self._input_processors.get(model_id)
             if processor is None:
                 return None
+            if self._active_renders >= self._max_concurrent_renders:
+                raise CoopQueueFullError("AsyncCoopEngine render queue is full")
             renderer = processor.renderer
             self._active_renders += 1
 
-        executor = getattr(renderer, "_executor", None)
+        is_mm = is_unrendered_multimodal_prompt(prompt)
+        executor = getattr(renderer, "_mm_executor" if is_mm else "_executor", None)
         if executor is None:
             with self._state_lock:
                 if self._fallback_render_executor is None:
@@ -398,13 +402,21 @@ class AsyncCoopEngine:
         while (item := self._output_queue.get()) is not None:
             try:
                 if isinstance(item, _RegisterOutputItem):
+                    try:
+                        runner.register_output_request(
+                            item.model_id,
+                            item.internal_id,
+                            item.request,
+                            item.prompt_text,
+                        )
+                    except BaseException as err:
+                        with suppress(RuntimeError):
+                            self._enqueue(_AbortCmd(item.model_id, [item.internal_id]))
+                        item.stream.loop.call_soon_threadsafe(
+                            item.stream.queue.put_nowait, err
+                        )
+                        continue
                     self._streams[item.internal_id] = item.stream
-                    runner.register_output_request(
-                        item.model_id,
-                        item.internal_id,
-                        item.request,
-                        item.prompt_text,
-                    )
                 else:
                     for step in item.steps:
                         outputs, aborts = runner.process_raw_step(
@@ -417,8 +429,13 @@ class AsyncCoopEngine:
                             self._dispatch_outputs(outputs)
             except BaseException as error:
                 logger.exception("AsyncCoopEngine output processor failed")
-                for state in list(self._streams.values()):
-                    state.loop.call_soon_threadsafe(state.queue.put_nowait, error)
+                with self._state_lock:
+                    if self._fatal_error is None:
+                        self._fatal_error = error
+                    self._accepting = False
+                self._stop.set()
+                self._wakeup.set()
+                break
 
     def _owner_loop(self) -> None:
         runner: CoopOfflineRunner | None = None
@@ -448,10 +465,22 @@ class AsyncCoopEngine:
                 self._accepting = True
         except BaseException as error:
             self._init_error = error
+            self._runner = None
+            if self._output_thread is not None and self._output_thread.is_alive():
+                self._output_queue.put(None)
+                self._output_thread.join(timeout=5.0)
+            self._output_thread = None
+            if runner is not None:
+                with suppress(Exception):
+                    runner.close()
+            for renderer in reversed(owned_renderers):
+                with suppress(Exception):
+                    renderer.shutdown()
             self._ready.set()
             return
 
         self._ready.set()
+        loop_error: BaseException | None = None
         try:
             while not self._stop.is_set():
                 self._wakeup.clear()
@@ -474,11 +503,12 @@ class AsyncCoopEngine:
                     runner.maintain_idle()
                     self._wakeup.wait(timeout=0.05)
         except BaseException as error:
+            loop_error = error
             with self._state_lock:
-                self._fatal_error = error
+                if self._fatal_error is None:
+                    self._fatal_error = error
                 self._accepting = False
             logger.exception("AsyncCoopEngine owner loop failed")
-            self._fail_pending(error)
         finally:
             with self._state_lock:
                 self._accepting = False
@@ -488,13 +518,20 @@ class AsyncCoopEngine:
                 self._input_processors.clear()
                 fallback_exec = self._fallback_render_executor
                 self._fallback_render_executor = None
+            # Join _output_thread BEFORE touching _streams in _fail_pending so
+            # _streams is never accessed concurrently from two threads.
             if self._output_thread is not None:
                 self._output_queue.put(None)
                 self._output_thread.join(timeout=10.0)
                 self._output_thread = None
             if fallback_exec is not None:
                 fallback_exec.shutdown(wait=True)
-            self._fail_pending(RuntimeError("AsyncCoopEngine closed"))
+            final_err = (
+                loop_error
+                or self._fatal_error
+                or RuntimeError("AsyncCoopEngine closed")
+            )
+            self._fail_pending(final_err)
             self._runner = None
             try:
                 runner.close()
@@ -595,8 +632,18 @@ class AsyncCoopEngine:
                 )
             else:
                 cmd.loop.call_soon_threadsafe(_set_future_exception, cmd.future, error)
+        while True:
+            try:
+                out_item = self._output_queue.get_nowait()
+            except Empty:
+                break
+            if isinstance(out_item, _RegisterOutputItem):
+                out_item.stream.loop.call_soon_threadsafe(
+                    out_item.stream.queue.put_nowait, error
+                )
         for state in list(self._streams.values()):
             state.loop.call_soon_threadsafe(state.queue.put_nowait, error)
+        self._streams.clear()
         self._streams.clear()
 
 

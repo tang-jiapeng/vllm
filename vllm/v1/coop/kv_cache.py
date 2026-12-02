@@ -294,11 +294,18 @@ def compute_working_set_blocks(
     """Compute a lean initial working-set block count for on-demand VMM commit."""
     cfg = spec.vllm_config
     max_seqs = max(cfg.scheduler_config.max_num_seqs, 1)
-    per_req_blocks = sum(group.max_allocated_blocks_per_request(cfg) for group in groups)
+    per_req_blocks = sum(
+        group.max_allocated_blocks_per_request(cfg) for group in groups
+    )
     target = max(required_blocks * 2, 1 + 2 * max_seqs * max(per_req_blocks, 1))
     cap_bytes = min(initial_bytes, 4 << 30)
     capped_blocks = cache.blocks_within(cap_bytes)
-    return max(required_blocks, min(target, capped_blocks))
+    ws_blocks = max(required_blocks, min(target, capped_blocks))
+    # Expose all logical blocks backed by the rounded physical VMM chunk(s) so
+    # CommittedBlockGate never hides already-mapped tail blocks.
+    max_initial_blocks = cache.blocks_within(initial_bytes)
+    chunk_backed = cache.blocks_within(cache.physical_bytes_for(ws_blocks))
+    return min(max_initial_blocks, max(ws_blocks, chunk_backed))
 
 
 def plan_extensible_cache(

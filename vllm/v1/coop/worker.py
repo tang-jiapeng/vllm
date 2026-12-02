@@ -314,7 +314,9 @@ class CoopMultiModelWorker:
             budgets = split_slot_cache_budget(config, self.ledger.cache_budget)
             if use_vmm:
                 try:
-                    base_granule = granule_size(torch.accelerator.current_device_index())
+                    base_granule = granule_size(
+                        torch.accelerator.current_device_index()
+                    )
                     desired_granule = (
                         round_up(
                             max(base_granule, config.vmm_chunk_bytes), base_granule
@@ -366,6 +368,11 @@ class CoopMultiModelWorker:
                                     model_id,
                                     cur_layout.name,
                                     last_error,
+                                )
+                                # Reset resolved layout so prepare_slot_cache_layout
+                                # actually re-resolves to a block-compact layout.
+                                slot.spec.vllm_config.cache_config.kv_cache_layout = (
+                                    None
                                 )
                                 layouts[model_id] = prepare_slot_cache_layout(
                                     slot.spec,
@@ -486,6 +493,13 @@ class CoopMultiModelWorker:
                 transient_peak_bytes=transient_peak,
                 safety_margin_bytes=config.safety_margin_bytes,
             )
+            if pre_vmm_bytes > self.ledger.cache_budget:
+                raise ValueError(
+                    f"Coop post-capture VMM KV budget ({self.ledger.cache_budget} "
+                    f"bytes) is smaller than pre-committed minimum "
+                    f"({pre_vmm_bytes} bytes) after Graph capture; increase "
+                    f"device_soft_limit_bytes ({config.device_soft_limit_bytes})"
+                )
             final_budgets = split_slot_cache_budget(config, self.ledger.cache_budget)
             for model_id, slot in self.slots.items():
                 cache = slot.model_runner.extensible_kv_cache
@@ -495,6 +509,15 @@ class CoopMultiModelWorker:
                     min(max_blocks, initial_blocks[model_id])
                     if config.initial_kv_mode == "working_set"
                     else max_blocks
+                )
+                target_blocks = max(target_blocks, cache.num_committed_blocks)
+                # Unlock full logical capacity of the rounded physical VMM chunk(s).
+                target_blocks = min(
+                    max_blocks,
+                    max(
+                        target_blocks,
+                        cache.blocks_within(cache.physical_bytes_for(target_blocks)),
+                    ),
                 )
                 target_blocks = max(target_blocks, cache.num_committed_blocks)
                 if target_blocks > cache.num_committed_blocks:
