@@ -57,6 +57,9 @@ class ServeSubcommand(CLISubcommand):
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
 
+        if getattr(args, "coop_ipc", False) and not getattr(args, "coop_config", None):
+            raise ValueError("--coop-ipc requires --coop-config")
+
         if getattr(args, "coop_config", None):
             from vllm.v1.coop.serving import serve_coop_config
 
@@ -92,6 +95,7 @@ class ServeSubcommand(CLISubcommand):
                 args.coop_config,
                 host=args.host or "0.0.0.0",
                 port=args.port,
+                use_ipc=bool(getattr(args, "coop_ipc", False)),
                 api_keys=getattr(args, "api_key", None),
                 ssl_keyfile=getattr(args, "ssl_keyfile", None),
                 ssl_certfile=getattr(args, "ssl_certfile", None),
@@ -222,6 +226,15 @@ class ServeSubcommand(CLISubcommand):
             help=(
                 "Path to a YAML or JSON Coop multi-model configuration file. "
                 "When set, serves all configured co-resident models in one process."
+            ),
+        )
+        serve_parser.add_argument(
+            "--coop-ipc",
+            action="store_true",
+            default=False,
+            help=(
+                "Run --coop-config in 2-process IPC mode (1 frontend API/MM/detok "
+                "process + 1 dedicated GPU CoopEngineCore process) for GIL isolation."
             ),
         )
         serve_parser.epilog = VLLM_SUBCMD_PARSER_EPILOG.format(subcmd=self.name)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
@@ -233,6 +234,80 @@ def plan_slot_kv_cache(
     return worker_cache, scheduler_cache
 
 
+def _align_capacity_for_non_compact(
+    spec: "SlotSpec",
+    layers: dict[str, KVCacheLayerConfig],
+    groups: list[KVCacheGroup],
+    worker_cache: KVCacheConfig,
+    scheduler_cache: KVCacheConfig,
+    granule: int,
+) -> tuple[KVCacheConfig, KVCacheConfig]:
+    """Align VA block capacity so every non-compact segment starts on a granule.
+
+    For uniform-stride non-block-compact layouts such as LHBNC ([L, H, B, N, C]),
+    each segment spans ``capacity_blocks * block_stride`` bytes. Aligning
+    ``capacity_blocks`` down to ``granule // gcd(granule, block_stride)`` keeps
+    every segment offset granule-aligned so ``shrink_segments_`` never shares a
+    boundary granule across adjacent segments while preserving native strides.
+    """
+    device_tensors = [t for t in worker_cache.kv_cache_tensors if not t.host_resident]
+    block_strides = {t.block_stride for t in device_tensors}
+    if len(block_strides) != 1:
+        raise ValueError(
+            f"Coop slot {spec.model_id!r} has heterogeneous block strides "
+            f"{sorted(block_strides)} under non-block-compact VMM layout"
+        )
+    stride = block_strides.pop()
+    block_align = granule // math.gcd(granule, stride)
+    aligned_blocks = (worker_cache.num_blocks // block_align) * block_align
+    if aligned_blocks < block_align:
+        raise ValueError(
+            f"Coop slot {spec.model_id!r} capacity {worker_cache.num_blocks} blocks "
+            f"is below granule alignment period {block_align} for VMM"
+        )
+    if aligned_blocks != worker_cache.num_blocks:
+        total_size = device_tensors[0].size
+        if total_size % worker_cache.num_blocks != 0:
+            raise ValueError(
+                f"Coop slot {spec.model_id!r} KV size {total_size} is not divisible "
+                f"by {worker_cache.num_blocks} blocks"
+            )
+        bytes_per_block = total_size // worker_cache.num_blocks
+        worker_cache, scheduler_cache = plan_slot_kv_cache(
+            spec, layers, groups, aligned_blocks * bytes_per_block
+        )
+    if (worker_cache.num_blocks * stride) % granule != 0:
+        raise ValueError(
+            f"Coop slot {spec.model_id!r} aligned capacity {worker_cache.num_blocks} "
+            f"does not produce granule-aligned segments for granule={granule}"
+        )
+    return worker_cache, scheduler_cache
+
+
+def compute_working_set_blocks(
+    spec: "SlotSpec",
+    groups: list[KVCacheGroup],
+    cache: ExtensibleKVCache,
+    required_blocks: int,
+    initial_bytes: int,
+) -> int:
+    """Compute a lean initial working-set block count for on-demand VMM commit."""
+    cfg = spec.vllm_config
+    max_seqs = max(cfg.scheduler_config.max_num_seqs, 1)
+    per_req_blocks = sum(
+        group.max_allocated_blocks_per_request(cfg) for group in groups
+    )
+    target = max(required_blocks * 2, 1 + 2 * max_seqs * max(per_req_blocks, 1))
+    cap_bytes = min(initial_bytes, 4 << 30)
+    capped_blocks = cache.blocks_within(cap_bytes)
+    ws_blocks = max(required_blocks, min(target, capped_blocks))
+    # Expose all logical blocks backed by the rounded physical VMM chunk(s) so
+    # CommittedBlockGate never hides already-mapped tail blocks.
+    max_initial_blocks = cache.blocks_within(initial_bytes)
+    chunk_backed = cache.blocks_within(cache.physical_bytes_for(ws_blocks))
+    return min(max_initial_blocks, max(ws_blocks, chunk_backed))
+
+
 def plan_extensible_cache(
     spec: "SlotSpec",
     layers: dict[str, KVCacheLayerConfig],
@@ -242,6 +317,7 @@ def plan_extensible_cache(
     initial_bytes: int,
     device: torch.device,
     granule: int,
+    initial_kv_mode: str = "eager",
 ) -> tuple[KVCacheConfig, KVCacheConfig, int, int]:
     worker_cache, scheduler_cache = plan_slot_kv_cache(
         spec, layers, groups, capacity_bytes
@@ -250,24 +326,45 @@ def plan_extensible_cache(
         raise ValueError(f"Coop slot {spec.model_id!r} has no device KV backing")
     cfg = spec.vllm_config
     layout = cfg.cache_config.get_resolved_kv_cache_layout()
-    if not layout.is_block_compact:
-        raise ValueError(
-            f"Coop slot {spec.model_id!r} needs a block-compact layout for VMM, "
-            f"got {layout.name}"
+    if layout.is_block_compact:
+        worker_cache = pad_kv_cache_segments(worker_cache, layout, granule)
+    elif not layout.is_block_outermost:
+        worker_cache, scheduler_cache = _align_capacity_for_non_compact(
+            spec, layers, groups, worker_cache, scheduler_cache, granule
         )
-    worker_cache = pad_kv_cache_segments(worker_cache, layout, granule)
-    cache = ExtensibleKVCache(worker_cache, device, layout, shrinkable=True)
+    cache = ExtensibleKVCache(
+        worker_cache,
+        device,
+        layout,
+        shrinkable=True,
+        min_granularity=granule,
+    )
     try:
-        initial_blocks = cache.blocks_within(initial_bytes)
+        if any(offset % granule != 0 for offset in cache.segment_offsets):
+            raise ValueError(
+                f"Coop slot {spec.model_id!r} VMM segments are not aligned to "
+                f"granule={granule} under layout {layout.name}"
+            )
+        max_initial_blocks = cache.blocks_within(initial_bytes)
         required_blocks = max(
             cache.min_committed_blocks,
             1 + sum(group.max_allocated_blocks_per_request(cfg) for group in groups),
         )
-        if initial_blocks < required_blocks:
+        if max_initial_blocks < required_blocks:
             raise ValueError(
                 f"Coop slot {spec.model_id!r} needs {required_blocks} committed "
-                f"KV blocks but {initial_bytes} bytes can back only {initial_blocks}"
+                f"KV blocks but {initial_bytes} bytes can back only "
+                f"{max_initial_blocks}"
             )
+        if initial_kv_mode == "working_set":
+            initial_blocks = min(
+                max_initial_blocks,
+                compute_working_set_blocks(
+                    spec, groups, cache, required_blocks, initial_bytes
+                ),
+            )
+        else:
+            initial_blocks = max_initial_blocks
     finally:
         cache.free()
     return worker_cache, scheduler_cache, initial_blocks, required_blocks

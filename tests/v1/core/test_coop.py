@@ -167,7 +167,12 @@ def test_coop_rejects_different_gpu_selections(make_config):
             "enforce_eager requires CUDAGraphMode.NONE",
         ),
         ("model_config", "original_max_model_len", -1, "fixed positive max_model_len"),
-        ("scheduler_config", "async_scheduling", True, "native synchronous scheduler"),
+        (
+            "scheduler_config",
+            "prefill_schedule_interval",
+            2,
+            "native scheduler and prefill interval 1",
+        ),
         ("cache_config", "enable_extensible_kv_cache", True, "VMM KV caches"),
         (
             "cache_config",
@@ -517,3 +522,105 @@ def test_coop_worker_preserves_an_existing_workspace(make_config, monkeypatch):
         assert current_workspace_manager() is workspace
     finally:
         reset_workspace_manager()
+
+
+def test_slot_completion_waiter_wakes_out_of_order_and_closes_cleanly():
+    from queue import Queue
+    from threading import Event
+
+    from vllm.v1.coop.engine_core import _SlotCompletionWaiter
+
+    class _GateEvent:
+        def __init__(self) -> None:
+            self._gate = Event()
+
+        def release(self) -> None:
+            self._gate.set()
+
+        def synchronize(self) -> None:
+            self._gate.wait(timeout=5.0)
+
+    ready_q: Queue[tuple[str, int]] = Queue()
+    wakeup = Event()
+    wa = _SlotCompletionWaiter("a", ready_q, wakeup)
+    wb = _SlotCompletionWaiter("b", ready_q, wakeup)
+    try:
+        ev_a = _GateEvent()
+        ev_b = _GateEvent()
+        wa.submit(0, ev_a)
+        wb.submit(1, ev_b)
+        assert not wakeup.is_set()
+
+        # Slot B finishes before Slot A -> wakes immediately out-of-order.
+        ev_b.release()
+        assert wakeup.wait(timeout=2.0)
+        assert ready_q.get(timeout=2.0) == ("b", 1)
+
+        wakeup.clear()
+        ev_a.release()
+        assert wakeup.wait(timeout=2.0)
+        assert ready_q.get(timeout=2.0) == ("a", 0)
+    finally:
+        wa.close()
+        wb.close()
+        assert not wa._thread.is_alive()
+        assert not wb._thread.is_alive()
+
+
+def test_coop_accepts_async_scheduling(make_config):
+    cfg = make_config()
+    cfg.scheduler_config.async_scheduling = True
+    coop = CoopConfig(
+        (SlotSpec("a", cfg),),
+        8 << 30,
+        max_concurrent_slots=3,
+        max_concurrent_prefills=1,
+        initial_kv_mode="working_set",
+        vmm_chunk_bytes=16 << 20,
+    )
+    assert coop.slots[0].vllm_config.scheduler_config.async_scheduling is True
+    assert coop.max_concurrent_slots == 3
+    assert coop.max_concurrent_prefills == 1
+    assert coop.initial_kv_mode == "working_set"
+    assert coop.vmm_chunk_bytes == 16 << 20
+
+
+def test_coop_clone_completion_output_preserves_all_fields():
+    from vllm.outputs import CompletionOutput
+    from vllm.v1.coop.entrypoint import clone_completion_output
+
+    orig = CompletionOutput(
+        index=0,
+        text="hello",
+        token_ids=[1, 2],
+        cumulative_logprob=-0.5,
+        logprobs=[{1: None}],  # type: ignore[list-item]
+        finish_reason=None,
+        weight_versions={"base": "v1"},
+    )
+    cloned = clone_completion_output(orig)
+    assert cloned is not orig
+    assert cloned.token_ids == [1, 2]
+    assert cloned.token_ids is not orig.token_ids
+    assert cloned.logprobs is not orig.logprobs
+    assert cloned.weight_versions == {"base": "v1"}
+    orig.token_ids.append(3)
+    assert cloned.token_ids == [1, 2]
+
+
+def test_coop_ipc_cli_flag_requires_coop_config():
+    import argparse
+
+    from vllm.entrypoints.cli.serve import ServeSubcommand
+
+    args = argparse.Namespace(
+        model_tag=None,
+        coop_config=None,
+        coop_ipc=True,
+    )
+    with pytest.raises(ValueError, match="--coop-ipc requires --coop-config"):
+        ServeSubcommand.cmd(args)
+
+
+
+

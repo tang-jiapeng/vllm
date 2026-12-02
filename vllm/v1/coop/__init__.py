@@ -5,6 +5,7 @@
 from vllm.v1.coop.async_engine import AsyncCoopEngine
 from vllm.v1.coop.config import CoopConfig, SlotSpec
 from vllm.v1.coop.entrypoint import CoopOfflineRunner, CoopOutput
+from vllm.v1.coop.ipc_engine import IPCAsyncCoopEngine
 from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
 from vllm.v1.coop.pipeline import (
     CoopPipeline,
@@ -22,6 +23,7 @@ __all__ = [
     "CoopOutput",
     "CoopPipeline",
     "ElasticStats",
+    "IPCAsyncCoopEngine",
     "MemoryLedgerSnapshot",
     "PipelineResult",
     "PipelineStage",

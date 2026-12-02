@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import ExitStack
-from copy import deepcopy
+from copy import copy
 from dataclasses import dataclass
 from traceback import clear_frames
 from typing import Any
@@ -17,13 +17,13 @@ from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers import renderer_from_config
 from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.renderers.params import ChatParams
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.coop.config import CoopConfig
 from vllm.v1.coop.engine_core import CoopEngineCore, CoopStepResult
 from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
 from vllm.v1.coop.slot import RequestHandle
 from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
-from vllm.v1.engine import FinishReason
+from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
 
@@ -88,6 +88,71 @@ def render_slot_chat(
     if add_generation_prompt:
         lines.append("assistant:")
     return "\n".join(lines)
+
+
+def clone_completion_output(choice: CompletionOutput) -> CompletionOutput:
+    """Shallow-copy a CompletionOutput and its mutable per-step lists."""
+    cloned = copy(choice)
+    cloned.token_ids = list(choice.token_ids)
+    if choice.logprobs is not None:
+        cloned.logprobs = list(choice.logprobs)
+    return cloned
+
+
+def is_unrendered_multimodal_prompt(prompt: Any) -> bool:
+    """Return whether `prompt` requires multimodal processor access during prep."""
+    if not isinstance(prompt, dict):
+        return False
+    if prompt.get("type") in ("token", "multimodal", "embeds"):
+        return False
+    return bool(prompt.get("multi_modal_data"))
+
+
+def prepare_slot_request(
+    processor: InputProcessor,
+    request_id: str,
+    prompt: str | list[int] | TokensPrompt | TextPrompt | EngineInput,
+    sampling_params: SamplingParams,
+) -> tuple[EngineCoreRequest, str | None]:
+    """Preprocess a prompt into an EngineCoreRequest off the GPU owner thread."""
+    # InputProcessor deep-copies params for generation and tokenizer updates.
+    sampling_params = replace(sampling_params, skip_clone=False)
+    model_config = processor.model_config
+    renderer = processor.renderer
+    if renderer.tokenizer is None and (
+        sampling_params.stop or sampling_params.bad_words
+    ):
+        raise ValueError("Stop strings and bad words require a tokenizer")
+    if isinstance(prompt, dict) and prompt.get("type") in (
+        "token",
+        "multimodal",
+        "embeds",
+    ):
+        rendered: Any = prompt
+    else:
+        if isinstance(prompt, list):
+            native_prompt: Any = TokensPrompt(prompt_token_ids=list(prompt))
+        else:
+            native_prompt = prompt
+        (rendered,) = renderer.render_cmpl(
+            [parse_model_prompt(model_config, native_prompt)]
+        )
+    request = processor.process_inputs(
+        request_id, rendered, sampling_params, supported_tasks=("generate",)
+    )
+    # Text-only slots on multimodal architectures route tokens through the
+    # text embedding; reject out-of-vocab placeholder IDs in that mode.
+    if (
+        model_config.is_multimodal_model
+        and not model_config.supports_multimodal_inputs
+    ):
+        assert request.prompt_token_ids is not None
+        if max(request.prompt_token_ids) >= model_config.get_vocab_size():
+            raise VLLMValidationError(
+                "Coop prompt contains a token outside the model vocabulary",
+                parameter="prompt_token_ids",
+            )
+    return request, rendered.get("prompt")
 
 
 @dataclass
@@ -168,68 +233,68 @@ class CoopOfflineRunner:
     ) -> RequestHandle:
         """Enqueue one text, token-ID, or multimodal prompt."""
         self._engine.check_admission(model_id)
-        # InputProcessor deep-copies params for generation and tokenizer updates.
-        sampling_params = replace(sampling_params, skip_clone=False)
-
         slot = self._slots[model_id]
-        processor = slot.input_processor
-        model_config = processor.model_config
-        renderer = processor.renderer
-        if renderer.tokenizer is None and (
-            sampling_params.stop or sampling_params.bad_words
-        ):
-            raise ValueError("Stop strings and bad words require a tokenizer")
-        if isinstance(prompt, dict) and prompt.get("type") in (
-            "token",
-            "multimodal",
-            "embeds",
-        ):
-            rendered: Any = prompt
-        else:
-            if isinstance(prompt, list):
-                native_prompt: Any = TokensPrompt(prompt_token_ids=list(prompt))
-            else:
-                native_prompt = prompt
-            (rendered,) = renderer.render_cmpl(
-                [parse_model_prompt(model_config, native_prompt)]
-            )
-        request = processor.process_inputs(
-            request_id, rendered, sampling_params, supported_tasks=("generate",)
+        request, prompt_text = prepare_slot_request(
+            slot.input_processor, request_id, prompt, sampling_params
         )
-        # Text-only slots on multimodal architectures route tokens through the
-        # text embedding; reject out-of-vocab placeholder IDs in that mode.
-        if (
-            model_config.is_multimodal_model
-            and not model_config.supports_multimodal_inputs
-        ):
-            assert request.prompt_token_ids is not None
-            if max(request.prompt_token_ids) >= model_config.get_vocab_size():
-                raise VLLMValidationError(
-                    "Coop prompt contains a token outside the model vocabulary",
-                    parameter="prompt_token_ids",
-                )
+        return self.add_prepared_request(
+            model_id, request, prompt_text, register_output=True
+        )
 
-        params = request.sampling_params
-        assert params is not None
+    def add_prepared_request(
+        self,
+        model_id: str,
+        request: EngineCoreRequest,
+        prompt_text: str | None,
+        *,
+        register_output: bool = True,
+    ) -> RequestHandle:
+        """Admit a pre-tokenized EngineCoreRequest on the owner thread."""
+        self._engine.check_admission(model_id)
         try:
             handle = self._engine.add_request(model_id, request)
         except BaseException as error:
             if self._engine.failed:
                 self._close_after_error(error)
             raise
-        internal_id = handle.internal_request_id
-        outputs = slot.output_processor
-        try:
-            outputs.add_request(
-                replace(request, request_id=internal_id, external_req_id=request_id),
-                rendered.get("prompt"),
-                queue=RequestOutputCollector(params.output_kind, internal_id),
-            )
-        except BaseException:
-            outputs.abort_requests([internal_id], internal=True)
-            self._engine.abort_requests(model_id, [internal_id])
-            raise
+        if register_output:
+            internal_id = handle.internal_request_id
+            try:
+                self.register_output_request(
+                    model_id, internal_id, request, prompt_text
+                )
+            except BaseException:
+                self._slots[model_id].output_processor.abort_requests(
+                    [internal_id], internal=True
+                )
+                self._engine.abort_requests(model_id, [internal_id])
+                raise
         return handle
+
+    def register_output_request(
+        self,
+        model_id: str,
+        internal_id: str,
+        request: EngineCoreRequest,
+        prompt_text: str | None,
+    ) -> None:
+        """Register request state in the slot's OutputProcessor."""
+        params = request.sampling_params
+        assert params is not None
+        outputs = self._slots[model_id].output_processor
+        outputs.add_request(
+            replace(
+                request,
+                request_id=internal_id,
+                external_req_id=request.request_id,
+            ),
+            prompt_text,
+            queue=RequestOutputCollector(params.output_kind, internal_id),
+        )
+
+    def abort_requests(self, model_id: str, internal_ids: list[str]) -> None:
+        """Abort requests on the owner thread (safe even if slot is in flight)."""
+        self._engine.abort_requests(model_id, internal_ids)
 
     def cancel(self, handle: RequestHandle) -> bool:
         """Queue cancellation of a live request, from any thread."""
@@ -264,11 +329,31 @@ class CoopOfflineRunner:
             self._close_after_error(error)
             raise
 
+    def has_event_waiters_for_all_in_flight(self) -> bool:
+        """Return whether all in-flight GPU steps will signal wakeup via waiters."""
+        return self._engine.has_event_waiters_for_all_in_flight()
+
+    def set_wakeup_event(self, wakeup: Any) -> None:
+        """Bind an external owner wakeup event to engine completion waiters."""
+        self._engine.set_wakeup_event(wakeup)
+
     def poll_step(self) -> list[CoopOutput]:
         """Advance runnable slots and harvest one ready step without blocking."""
         self._engine.check_running()
         try:
             return self._process_step(self._engine.poll_step(), final_only=False)
+        except BaseException as error:
+            self._close_after_error(error)
+            raise
+
+    def poll_steps(self) -> list[CoopOutput]:
+        """Advance runnable slots, harvest all ready steps, and refill GPU."""
+        self._engine.check_running()
+        try:
+            outputs: list[CoopOutput] = []
+            for step in self._engine.poll_steps():
+                outputs.extend(self._process_step(step, final_only=False))
+            return outputs
         except BaseException as error:
             self._close_after_error(error)
             raise
@@ -294,15 +379,30 @@ class CoopOfflineRunner:
             raise
         return outputs
 
-    def _process_step(
-        self, step: CoopStepResult, *, final_only: bool
-    ) -> list[CoopOutput]:
-        outputs = []
+    def poll_raw_steps(self) -> list[CoopStepResult]:
+        """Harvest ready raw GPU step outputs and immediately refill slots."""
+        self._engine.check_running()
+        try:
+            return self._engine.poll_steps()
+        except BaseException as error:
+            self._close_after_error(error)
+            raise
+
+    def process_raw_step(
+        self, step: CoopStepResult, *, final_only: bool = False
+    ) -> tuple[list[CoopOutput], list[tuple[str, list[str]]]]:
+        """Detokenize a raw step result and return (outputs, pending_aborts)."""
+        outputs: list[CoopOutput] = []
+        aborts: list[tuple[str, list[str]]] = []
         for entry in step.outputs:
             handle = entry.handle
             processor = self._slots[handle.model_id].output_processor
             internal_id = handle.internal_request_id
-            collector = processor.request_states[internal_id].queue
+            state = processor.request_states.get(internal_id)
+            if state is None:
+                continue
+            output_kind = state.output_kind
+            collector = state.queue
             assert collector is not None
             cancelled = entry.output.finish_reason == FinishReason.ABORT
             if cancelled:
@@ -311,9 +411,7 @@ class CoopOfflineRunner:
             else:
                 processed = processor.process_outputs([entry.output])
                 if processed.reqs_to_abort:
-                    self._engine.abort_requests(
-                        handle.model_id, processed.reqs_to_abort
-                    )
+                    aborts.append((handle.model_id, list(processed.reqs_to_abort)))
             finished = not processor.has_request(internal_id)
             if final_only and not finished:
                 continue
@@ -334,10 +432,24 @@ class CoopOfflineRunner:
                     ]
                     output.prompt_logprobs = None
                     output.prompt_token_id_logprobs = None
-                # Nonterminal cumulative outputs can share live token/logprob lists.
-                outputs.append(
-                    CoopOutput(handle, output if finished else deepcopy(output))
-                )
+                if finished or cancelled or output_kind == RequestOutputKind.DELTA:
+                    # DELTA outputs allocate fresh CompletionOutputs per step.
+                    outputs.append(CoopOutput(handle, output))
+                else:
+                    # Nonterminal cumulative outputs share live token/logprob lists.
+                    cloned = copy(output)
+                    cloned.outputs = [
+                        clone_completion_output(c) for c in output.outputs
+                    ]
+                    outputs.append(CoopOutput(handle, cloned))
+        return outputs, aborts
+
+    def _process_step(
+        self, step: CoopStepResult, *, final_only: bool
+    ) -> list[CoopOutput]:
+        outputs, aborts = self.process_raw_step(step, final_only=final_only)
+        for model_id, req_ids in aborts:
+            self._engine.abort_requests(model_id, req_ids)
         return outputs
 
     def close(self) -> None:

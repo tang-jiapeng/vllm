@@ -20,6 +20,11 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+try:
+    import orjson
+except ImportError:
+    orjson = None  # type: ignore[assignment]
+
 from vllm import envs
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 from vllm.engine.arg_utils import EngineArgs
@@ -27,6 +32,12 @@ from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.coop.async_engine import AsyncCoopEngine, CoopQueueFullError
 from vllm.v1.coop.config import CoopConfig, SlotSpec
+
+
+def _sse_data(payload: dict[str, Any]) -> bytes:
+    if orjson is not None:
+        return b"data: " + orjson.dumps(payload) + b"\n\n"
+    return f"data: {json.dumps(payload)}\n\n".encode()
 
 
 def _openai_error(
@@ -130,7 +141,7 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         engine_kwargs.setdefault("enable_chunked_prefill", True)
         engine_kwargs.setdefault("enable_prefix_caching", False)
         engine_kwargs.setdefault("enable_extensible_kv_cache", False)
-        engine_kwargs.setdefault("async_scheduling", False)
+        engine_kwargs.setdefault("async_scheduling", True)
         engine_kwargs.setdefault("max_num_seqs", 4)
         engine_kwargs.setdefault("stream_interval", 1)
 
@@ -216,6 +227,9 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         )
 
     peer_chunk = raw.get("peer_aware_chunk_tokens")
+    vmm_chunk = raw.get("vmm_chunk_bytes")
+    max_conc_slots = raw.get("max_concurrent_slots")
+    max_conc_prefills = raw.get("max_concurrent_prefills")
     return CoopConfig(
         slots=tuple(slots),
         device_soft_limit_bytes=int(soft_limit),
@@ -234,6 +248,15 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         vmm_tail_compaction=bool(raw.get("vmm_tail_compaction", False)),
         weight_elasticity=raw.get("weight_elasticity", "resident"),
         offload_weights_after_ms=float(raw.get("offload_weights_after_ms", 0.0)),
+        enable_step_telemetry=bool(raw.get("enable_step_telemetry", False)),
+        initial_kv_mode=raw.get("initial_kv_mode", "working_set"),
+        vmm_chunk_bytes=int(vmm_chunk) if vmm_chunk is not None else (16 << 20),
+        max_concurrent_slots=(
+            int(max_conc_slots) if max_conc_slots is not None else None
+        ),
+        max_concurrent_prefills=(
+            int(max_conc_prefills) if max_conc_prefills is not None else None
+        ),
     )
 
 
@@ -445,7 +468,7 @@ def build_coop_app(
 
         if req.stream:
 
-            async def event_stream() -> AsyncIterator[str]:
+            async def event_stream() -> AsyncIterator[bytes]:
                 prompt_tokens = 0
                 completion_tokens = 0
                 completed = False
@@ -472,7 +495,7 @@ def build_coop_app(
                                 }
                             ],
                         }
-                        yield f"data: {json.dumps(payload)}\n\n"
+                        yield _sse_data(payload)
                     if completed:
                         _record_usage(req.model, prompt_tokens, completion_tokens)
                 except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
@@ -486,8 +509,8 @@ def build_coop_app(
                             ),
                         }
                     }
-                    yield f"data: {json.dumps(err_body)}\n\n"
-                yield "data: [DONE]\n\n"
+                    yield _sse_data(err_body)
+                yield b"data: [DONE]\n\n"
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -544,7 +567,7 @@ def build_coop_app(
 
         if req.stream:
 
-            async def event_stream() -> AsyncIterator[str]:
+            async def event_stream() -> AsyncIterator[bytes]:
                 first = True
                 prompt_tokens = 0
                 completion_tokens = 0
@@ -576,7 +599,7 @@ def build_coop_app(
                                 }
                             ],
                         }
-                        yield f"data: {json.dumps(payload)}\n\n"
+                        yield _sse_data(payload)
                     if completed:
                         _record_usage(req.model, prompt_tokens, completion_tokens)
                 except (ValueError, VLLMValidationError, CoopQueueFullError) as error:
@@ -590,8 +613,8 @@ def build_coop_app(
                             ),
                         }
                     }
-                    yield f"data: {json.dumps(err_body)}\n\n"
-                yield "data: [DONE]\n\n"
+                    yield _sse_data(err_body)
+                yield b"data: [DONE]\n\n"
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -633,11 +656,31 @@ def build_coop_app(
     return app
 
 
+def _configure_rocm_hw_queues_from_file(config_path: str | Path) -> None:
+    """Set GPU_MAX_HW_QUEUES before load_coop_config() touches HIP."""
+    from vllm.v1.coop.worker import configure_rocm_hw_queues
+
+    p = Path(config_path)
+    try:
+        raw = (
+            json.loads(p.read_text())
+            if p.suffix.lower() == ".json"
+            else yaml.safe_load(p.read_text())
+        )
+    except Exception:
+        return
+    if isinstance(raw, dict) and isinstance(raw.get("slots"), list):
+        num_slots = len(raw["slots"])
+        if num_slots > 1 and raw.get("spatial_mode", "off") not in ("off", False):
+            configure_rocm_hw_queues(num_slots)
+
+
 def serve_coop_config(
     config_path: str | Path,
     *,
     host: str = "127.0.0.1",
     port: int = 8000,
+    use_ipc: bool = False,
     api_keys: Sequence[str] | None = None,
     ssl_keyfile: str | None = None,
     ssl_certfile: str | None = None,
@@ -648,8 +691,15 @@ def serve_coop_config(
     """Load a Coop config file and launch its OpenAI-compatible HTTP server."""
     import uvicorn
 
+    _configure_rocm_hw_queues_from_file(config_path)
     config = load_coop_config(config_path)
-    engine = AsyncCoopEngine(config)
+    engine: Any
+    if use_ipc:
+        from vllm.v1.coop.ipc_engine import IPCAsyncCoopEngine
+
+        engine = IPCAsyncCoopEngine(config_path, config)
+    else:
+        engine = AsyncCoopEngine(config)
     app = build_coop_app(engine, manage_lifecycle=True, api_keys=api_keys)
     uvicorn_kwargs: dict[str, Any] = {}
     if ssl_keyfile is not None:
@@ -670,8 +720,11 @@ def main() -> None:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--coop-ipc", action="store_true", default=False)
     args = parser.parse_args()
-    serve_coop_config(args.config, host=args.host, port=args.port)
+    serve_coop_config(
+        args.config, host=args.host, port=args.port, use_ipc=args.coop_ipc
+    )
 
 
 if __name__ == "__main__":

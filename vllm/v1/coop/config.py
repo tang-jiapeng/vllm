@@ -79,6 +79,17 @@ class CoopConfig:
     """Idle model weight residency (`resident` or CPU-offloaded `sleep_cpu`)."""
     offload_weights_after_ms: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     """Idle time in milliseconds after KV reclaim before offloading slot weights."""
+    enable_step_telemetry: bool = Field(default=False)
+    """Record per-step GPU timing events and Graph stats (auto-enabled for DRR)."""
+    initial_kv_mode: Literal["eager", "working_set"] = Field(default="eager")
+    """Initial VMM KV commit policy (`eager` fills split budget; `working_set`
+    commits on demand and is the default in `load_coop_config`)."""
+    vmm_chunk_bytes: int | None = Field(default=None, gt=0)
+    """Optional coarse physical VMM allocation chunk size in bytes (e.g. 16 MiB)."""
+    max_concurrent_slots: int | None = Field(default=None, gt=0)
+    """Maximum number of slots concurrently in flight (defaults to min(N, 2))."""
+    max_concurrent_prefills: int | None = Field(default=None, gt=0)
+    """Optional cap on simultaneously in-flight prefill slots for co-scheduling."""
 
     def __post_init__(self) -> None:
         if self.safety_margin_bytes >= self.device_soft_limit_bytes:
@@ -236,11 +247,10 @@ def _unsupported_configuration(cfg: VllmConfig) -> str | None:
     if model.max_model_len <= 0 or model.original_max_model_len == -1:
         return "Coop requires a fixed positive max_model_len"
     if (
-        scheduler.async_scheduling is not False
-        or scheduler.scheduler_cls is not None
+        scheduler.scheduler_cls is not None
         or scheduler.prefill_schedule_interval != 1
     ):
-        return "Coop requires the native synchronous scheduler and prefill interval 1"
+        return "Coop requires the native scheduler and prefill interval 1"
     if (
         scheduler.max_num_scheduled_tokens is not None
         and scheduler.max_num_scheduled_tokens > scheduler.max_num_batched_tokens

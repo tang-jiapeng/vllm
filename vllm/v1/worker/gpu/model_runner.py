@@ -700,6 +700,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         extensible: bool = False,
         shrinkable: bool = False,
         graph_pool: tuple[int, int] | None = None,
+        vmm_chunk_bytes: int | None = None,
     ) -> None:
         """Initialize the KV cache and everything that depends on its layout.
 
@@ -718,6 +719,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.cache_config.get_resolved_kv_cache_layout(),
                 export_handle_types=kv_cache_export_handle_types(self.vllm_config),
                 shrinkable=shrinkable,
+                min_granularity=vmm_chunk_bytes,
             )
 
         block_table_max_model_len = self.max_model_len

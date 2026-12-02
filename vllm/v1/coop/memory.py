@@ -464,12 +464,12 @@ class VMMKVPoolController:
             name, target_budget, self.ledger.device_limit_bytes
         )
         added = mem.physical_cache_bytes - previous
-        if added <= 0:
-            return 0
-        self.ledger.grant_slot(name, added)
-        gate.resize(blocks)
-        mem.last_rebalance_monotonic = monotonic()
-        return added
+        if added > 0:
+            self.ledger.grant_slot(name, added)
+        if blocks > gate.committed_blocks:
+            gate.resize(blocks)
+            mem.last_rebalance_monotonic = monotonic()
+        return max(added, 0)
 
     def offload_weights(self, slot: EngineModelSlot) -> int:
         """Offload an IDLE_RECLAIMED slot's device weights to host memory."""
@@ -790,6 +790,8 @@ class VMMKVPoolController:
             )
             previous = mem.physical_cache_bytes
             if desired <= previous:
+                if gate is not None:
+                    self.extend(slot, previous)
                 continue
             donors = self._make_room(
                 slots,

@@ -93,6 +93,7 @@ class ExtensibleKVCache:
         layout: KVCacheLayout,
         export_handle_types: int = 0,
         shrinkable: bool = False,
+        min_granularity: int | None = None,
     ):
         tensors = [
             tensor
@@ -131,6 +132,7 @@ class ExtensibleKVCache:
             ],
             export_handle_types=export_handle_types,
             shrinkable=shrinkable,
+            min_granularity=min_granularity,
         )
 
     def _segments(

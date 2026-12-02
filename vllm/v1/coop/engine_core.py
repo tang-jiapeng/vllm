@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections import defaultdict
+import gc
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
-from threading import Lock, get_ident
+from queue import Empty, Queue
+from threading import Event, Lock, Thread, get_ident
 from time import monotonic, sleep
 from traceback import clear_frames
 from typing import Any
@@ -15,6 +17,7 @@ from msgspec.structs import replace
 
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams, SamplingType
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.coop.config import CoopConfig
@@ -102,6 +105,55 @@ _DEFAULT_PREFILL_EWMA_MS = 250.0
 _EWMA_ALPHA = 0.25
 
 
+class _SlotCompletionWaiter:
+    """Dedicated waiter thread per slot using blocking GPU event sync.
+
+    Calls `copy_event.synchronize()` in C++ (releasing the GIL, 0% CPU) and
+    notifies the owner thread immediately via `ready_queue` + `wakeup`.
+    One thread per slot guarantees strict FIFO ordering within a slot while
+    allowing out-of-order notifications across slots.
+    """
+
+    def __init__(
+        self,
+        model_id: str,
+        ready_queue: Queue[tuple[str, int]],
+        wakeup: Event,
+    ) -> None:
+        self._model_id = model_id
+        self._ready_queue = ready_queue
+        self._wakeup = wakeup
+        self._in_queue: Queue[tuple[int, Any] | None] = Queue()
+        self._thread = Thread(
+            target=self._run,
+            name=f"coop-waiter-{model_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def set_wakeup(self, wakeup: Event) -> None:
+        self._wakeup = wakeup
+
+    def submit(self, launch_order: int, event: Any) -> None:
+        self._in_queue.put((launch_order, event))
+
+    def _run(self) -> None:
+        while (item := self._in_queue.get()) is not None:
+            launch_order, event = item
+            try:
+                if event is not None:
+                    event.synchronize()
+            except Exception:
+                # Surface any GPU error when the owner calls get_output().
+                pass
+            self._ready_queue.put((self._model_id, launch_order))
+            self._wakeup.set()
+
+    def close(self) -> None:
+        self._in_queue.put(None)
+        self._thread.join(timeout=5.0)
+
+
 @dataclass(frozen=True)
 class _PendingSlotStep:
     model_id: str
@@ -112,6 +164,7 @@ class _PendingSlotStep:
     launch_order: int = 0
     is_prefill: bool = False
     uses_graph: bool = False
+    has_waiter: bool = False
 
     def is_ready(self) -> bool:
         raw = self.raw_output
@@ -154,7 +207,10 @@ def _min_atomic_schedule_tokens(scheduler: Scheduler) -> int:
 def _slot_next_is_prefill(slot: EngineModelSlot) -> bool:
     """Estimate whether the slot's next scheduled step will run prefill."""
     scheduler = slot.scheduler
-    if scheduler.waiting:
+    if (
+        scheduler.waiting
+        and len(scheduler.running) < scheduler.max_num_running_reqs
+    ):
         return True
     return any(
         req.num_computed_tokens < req.num_prompt_tokens for req in scheduler.running
@@ -221,13 +277,42 @@ class CoopEngineCore:
         self._scheduling_policy = config.scheduling_policy
         self._graph_pool_mode = config.graph_pool_mode
         self._peer_aware_chunk_tokens = config.peer_aware_chunk_tokens
-        # Match startup memory ledger's top-2 transient activation peak budget:
-        # at most 2 independent GPU steps execute concurrently at once.
-        self._pipeline_depth = (
-            2 if config.async_pipeline and len(self._slot_order) > 1 else 1
+        self._enable_step_telemetry = (
+            config.enable_step_telemetry or config.scheduling_policy == "gpu_time_drr"
         )
-        self._in_flight: dict[str, _PendingSlotStep] = {}
+        self._last_maintain_monotonic = 0.0
+        self._maintain_dirty = True
+        # Match startup memory ledger's top-K transient activation peak budget:
+        # at most K independent GPU slots execute concurrently at once.
+        max_k = config.max_concurrent_slots or 2
+        self._pipeline_depth = (
+            min(len(self._slot_order), max_k)
+            if config.async_pipeline and len(self._slot_order) > 1
+            else 1
+        )
+        self._max_concurrent_prefills = config.max_concurrent_prefills
+        self._active_headroom_blocks = config.active_shrink_headroom_blocks
+        # When async_pipeline=False with multiple slots (_pipeline_depth=1),
+        # keep per-slot depth at 1 so one slot cannot monopolize the single slot
+        # quota and starve peer slots under AsyncScheduler.
+        allow_depth2 = config.async_pipeline or len(self._slot_order) == 1
+        self._slot_max_depth: dict[str, int] = {
+            slot.model_id: (
+                2
+                if allow_depth2 and slot.vllm_config.scheduler_config.async_scheduling
+                else 1
+            )
+            for slot in config.slots
+        }
+        self._slot_queues: dict[str, deque[_PendingSlotStep]] = {
+            mid: deque() for mid in self._slot_order
+        }
         self._in_flight_models: set[str] = set()
+        self._pending_aborts: dict[str, list[str]] = defaultdict(list)
+        self._ready_queue: Queue[tuple[str, int]] = Queue()
+        self._ready_orders: set[int] = set()
+        self._wakeup: Event = Event()
+        self._waiters: dict[str, _SlotCompletionWaiter] = {}
         self._next_step_id = 0
         self._next_launch_order = 0
         self._overlapped_steps = 0
@@ -244,20 +329,37 @@ class CoopEngineCore:
         self._memory_controller: VMMKVPoolController | None = None
         try:
             self._worker = CoopMultiModelWorker(config)
+            # ExitStack runs callbacks LIFO: register _worker.close first so
+            # _close_waiters and _shutdown_schedulers finish BEFORE GPU teardown.
             self._cleanup.callback(self._worker.close)
             self._cleanup.callback(self.slots.clear)
             self._cleanup.callback(self._shutdown_schedulers)
+            # On ROCm multi-stream spatial mode, concurrent hipEventSynchronize
+            # calls from background waiter threads contend on rocclr's internal
+            # queue/host-wait lock and serialize independent streams. Use
+            # non-blocking event.query() polling in that mode instead.
+            use_waiter_threads = not (
+                current_platform.is_rocm()
+                and config.spatial_mode != "off"
+                and len(self._slot_order) > 1
+            )
             for worker_slot in self._worker.slots.values():
                 scheduler, gate, manager, block_hasher = self._build_scheduler(
                     worker_slot
                 )
-                self.slots[worker_slot.spec.model_id] = EngineModelSlot(
+                mid = worker_slot.spec.model_id
+                self.slots[mid] = EngineModelSlot(
                     worker_slot.spec,
                     scheduler,
                     committed_block_gate=gate,
                     structured_output_manager=manager,
                     block_hasher=block_hasher,
                 )
+                if use_waiter_threads:
+                    self._waiters[mid] = _SlotCompletionWaiter(
+                        mid, self._ready_queue, self._wakeup
+                    )
+            self._cleanup.callback(self._close_waiters)
             if config.elastic_mode != "static":
                 self._memory_controller = VMMKVPoolController(
                     self._worker,
@@ -270,6 +372,11 @@ class CoopEngineCore:
                     weight_elasticity=config.weight_elasticity,
                     offload_weights_after_ms=config.offload_weights_after_ms,
                 )
+            # Freeze resident model/framework objects to avoid Gen-2 GC STW
+            # pauses during steady-state multi-model serving (matches EngineCore).
+            gc.collect()
+            gc.freeze()
+            self._cleanup.callback(gc.unfreeze)
         except BaseException as error:
             self._fail(error)
             raise
@@ -295,7 +402,8 @@ class CoopEngineCore:
                 block_hasher = get_request_block_hasher(
                     hash_block_size, hash_fn, cfg.num_hash_lookahead_tokens
                 )
-            scheduler = Scheduler(
+            scheduler_cls = cfg.scheduler_config.get_scheduler_cls()
+            scheduler = scheduler_cls(
                 cfg,
                 cache,
                 manager,
@@ -322,6 +430,17 @@ class CoopEngineCore:
             slot.structured_output_manager,
             slot.block_hasher,
         ) = self._build_scheduler(worker_slot)
+
+    def _close_waiters(self) -> None:
+        for waiter in self._waiters.values():
+            waiter.close()
+        self._waiters.clear()
+
+    def set_wakeup_event(self, wakeup: Event) -> None:
+        """Bind an external owner wakeup event to all completion waiters."""
+        self._wakeup = wakeup
+        for waiter in self._waiters.values():
+            waiter.set_wakeup(wakeup)
 
     def _shutdown_schedulers(self) -> None:
         for slot in self.slots.values():
@@ -412,19 +531,36 @@ class CoopEngineCore:
         except BaseException as error:
             self._fail(error)
             raise
+        self._maintain_dirty = True
         return handle
 
+    def _flush_pending_aborts(self, model_id: str) -> None:
+        pending = self._pending_aborts.pop(model_id, None)
+        if not pending:
+            return
+        for request in self.slots[model_id].scheduler.finish_requests(
+            pending, RequestStatus.FINISHED_ABORTED
+        ):
+            self._retire(request.request_id)
+        self._maintain_dirty = True
+
     def abort_requests(self, model_id: str, internal_ids: list[str]) -> None:
-        """Clean up requests whose outputs have already been finalized."""
+        """Clean up requests whose outputs have already been finalized.
+
+        If the slot already has a subsequent step in flight (e.g. refill-first
+        or AsyncScheduler), defer the abort until the next safe scheduler point.
+        """
         self.check_running()
+        if not internal_ids:
+            return
         if model_id in self._in_flight_models:
-            raise RuntimeError(
-                f"Cannot abort finalized requests while slot {model_id!r} is in flight"
-            )
+            self._pending_aborts[model_id].extend(internal_ids)
+            return
         for request in self.slots[model_id].scheduler.finish_requests(
             internal_ids, RequestStatus.FINISHED_ABORTED
         ):
             self._retire(request.request_id)
+        self._maintain_dirty = True
 
     def cancel(self, handle: RequestHandle) -> bool:
         """Queue cancellation of a live admission. May be called from any thread."""
@@ -436,6 +572,8 @@ class CoopEngineCore:
             return True
 
     def _update_step_ewmas(self) -> None:
+        if not self._enable_step_telemetry:
+            return
         for item in self._worker.step_timer.poll_completed_gpu_ms():
             if item.gpu_ms is None or item.num_scheduled_tokens <= 0:
                 continue
@@ -452,16 +590,63 @@ class CoopEngineCore:
                     _EWMA_ALPHA * item.gpu_ms + (1.0 - _EWMA_ALPHA) * prev
                 )
 
+    def _maybe_maintain(self, *, force: bool = False) -> None:
+        if self._memory_controller is None:
+            return
+        # Fast O(1) low-water check so steady-state decode under working_set
+        # triggers on-demand VMM growth before hitting scheduler preemption.
+        low_water = any(
+            s.committed_block_gate is not None
+            and (s.scheduler.running or s.scheduler.waiting)
+            and s.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+            <= self._active_headroom_blocks
+            for s in self.slots.values()
+        )
+        now = monotonic()
+        if (
+            not force
+            and not low_water
+            and not self._maintain_dirty
+            and (now - self._last_maintain_monotonic) < 0.05
+        ):
+            return
+        self._maintain_dirty = False
+        self._last_maintain_monotonic = now
+        self._memory_controller.maintain(
+            self.slots,
+            now,
+            in_flight_models=self._in_flight_models,
+        )
+
     def drain_telemetry(self, *, wait: bool = False) -> list[StepTelemetry]:
         """Return completed GPU step timings in submission order."""
         self.check_running()
         self._update_step_ewmas()
         return self._worker.step_timer.harvest_ready(wait=wait)
 
+    def _queue_heads(self) -> list[_PendingSlotStep]:
+        return [q[0] for q in self._slot_queues.values() if q]
+
+    def _all_in_flight(self) -> list[_PendingSlotStep]:
+        return [p for q in self._slot_queues.values() for p in q]
+
+    def _pop_queue_head(self, pending: _PendingSlotStep) -> None:
+        q = self._slot_queues[pending.model_id]
+        assert q and q[0] is pending
+        q.popleft()
+        if not q:
+            self._in_flight_models.discard(pending.model_id)
+        self._ready_orders.discard(pending.launch_order)
+
+    def has_event_waiters_for_all_in_flight(self) -> bool:
+        """Return whether every currently in-flight queue head has a waiter."""
+        heads = self._queue_heads()
+        return bool(heads) and all(p.has_waiter for p in heads)
+
     def has_unfinished_requests(self) -> bool:
         """Return whether any slot has queued, running, or in-flight work."""
         self.check_running()
-        return bool(self._in_flight) or any(
+        return bool(self._in_flight_models) or any(
             slot.scheduler.has_requests() for slot in self.slots.values()
         )
 
@@ -504,14 +689,11 @@ class CoopEngineCore:
         try:
             self._update_step_ewmas()
             outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
-            if self._memory_controller is not None:
-                self._memory_controller.maintain(
-                    self.slots,
-                    monotonic(),
-                    in_flight_models=self._in_flight_models,
-                )
+            if outputs:
+                self._maintain_dirty = True
+            self._maybe_maintain(force=True)
             self._fill_pipeline()
-            if not self._in_flight:
+            if not self._in_flight_models:
                 return CoopStepResult(None, 0, 0, outputs)
             pending = self._pop_ready_or_wait()
             return self._finalize_step(pending, outputs)
@@ -521,49 +703,104 @@ class CoopEngineCore:
 
     def poll_step(self) -> CoopStepResult:
         """Advance runnable slots and finalize one ready step without blocking."""
+        results = self.poll_steps(max_harvest=1)
+        if not results:
+            return CoopStepResult(None, 0, 0, [])
+        return results[0]
+
+    def poll_steps(self, *, max_harvest: int | None = None) -> list[CoopStepResult]:
+        """Advance runnable slots, harvest ready steps, and immediately refill."""
         self.check_running()
         try:
             self._update_step_ewmas()
             outputs = self._apply_cancellations(exclude_models=self._in_flight_models)
-            if self._memory_controller is not None:
-                self._memory_controller.maintain(
-                    self.slots,
-                    monotonic(),
-                    in_flight_models=self._in_flight_models,
-                )
+            if outputs:
+                self._maintain_dirty = True
+            self._maybe_maintain()
             self._fill_pipeline()
-            pending = self._find_ready()
-            if pending is None:
-                return CoopStepResult(None, 0, 0, outputs)
-            oldest_order = min(p.launch_order for p in self._in_flight.values())
-            if pending.launch_order > oldest_order:
-                self._out_of_order_completions += 1
-            del self._in_flight[pending.model_id]
-            self._in_flight_models.remove(pending.model_id)
-            return self._finalize_step(pending, outputs)
+            results: list[CoopStepResult] = []
+            while max_harvest is None or len(results) < max_harvest:
+                pending = self._find_ready()
+                if pending is None:
+                    break
+                heads = self._queue_heads()
+                oldest_order = min(p.launch_order for p in heads)
+                if pending.launch_order > oldest_order:
+                    self._out_of_order_completions += 1
+                self._pop_queue_head(pending)
+                step_outputs = outputs if not results else []
+                results.append(self._finalize_step(pending, step_outputs))
+            if results:
+                # Refill-first: immediately launch the next GPU step for freed
+                # slot(s) before returning outputs for CPU detokenization/SSE.
+                self._maybe_maintain()
+                self._fill_pipeline()
+            elif outputs:
+                results.append(CoopStepResult(None, 0, 0, outputs))
+            return results
         except BaseException as error:
             self._fail(error)
             raise
 
-    def _runnable_slots(self) -> list[EngineModelSlot]:
+    def _runnable_slots(
+        self, stalled: set[str] | None = None
+    ) -> list[EngineModelSlot]:
         ordered: list[EngineModelSlot] = []
         n = len(self._slot_order)
+        active_slots = len(self._in_flight_models)
+        # When N > _pipeline_depth and an idle runnable slot is waiting for a
+        # concurrency slot, let active slots drain from depth=1 -> 0 instead of
+        # indefinitely refilling to depth=2 and starving waiting peers.
+        has_waiting_idle_slot = (
+            n > self._pipeline_depth
+            and active_slots >= self._pipeline_depth
+            and any(
+                not self._slot_queues[mid]
+                and (not stalled or mid not in stalled)
+                and self.slots[mid].scheduler.has_requests()
+                and self.slots[mid].scheduler.should_schedule()
+                for mid in self._slot_order
+            )
+        )
+        in_flight_prefills = (
+            len({p.model_id for p in self._all_in_flight() if p.is_prefill})
+            if self._max_concurrent_prefills is not None
+            else 0
+        )
         for offset in range(n):
             model_id = self._slot_order[(self._next_slot_index + offset) % n]
-            if model_id in self._in_flight_models:
+            if stalled and model_id in stalled:
+                continue
+            q = self._slot_queues[model_id]
+            if len(q) >= self._slot_max_depth[model_id]:
+                continue
+            if q and has_waiting_idle_slot:
+                continue
+            if not q and active_slots >= self._pipeline_depth:
                 continue
             slot = self.slots[model_id]
-            if slot.scheduler.has_requests():
-                ordered.append(slot)
+            if not (slot.scheduler.has_requests() and slot.scheduler.should_schedule()):
+                continue
+            # Phase-aware prefill gate: avoid colliding two heavy prefills/ViTs
+            # while still letting decode slots overlap freely.
+            if (
+                self._max_concurrent_prefills is not None
+                and not any(p.is_prefill for p in q)
+                and in_flight_prefills >= self._max_concurrent_prefills
+                and _slot_next_is_prefill(slot)
+            ):
+                continue
+            ordered.append(slot)
         return ordered
 
     def _pick_complementary(
         self, candidates: list[EngineModelSlot]
     ) -> EngineModelSlot | None:
-        if not self._worker.spatial_stats.enabled or not self._in_flight:
+        in_flight = self._all_in_flight()
+        if not self._worker.spatial_stats.enabled or not in_flight:
             return None
-        in_flight_prefill = any(p.is_prefill for p in self._in_flight.values())
-        in_flight_decode = any(not p.is_prefill for p in self._in_flight.values())
+        in_flight_prefill = any(p.is_prefill for p in in_flight)
+        in_flight_decode = any(not p.is_prefill for p in in_flight)
         if in_flight_prefill and not in_flight_decode:
             for slot in candidates:
                 if not _slot_next_is_prefill(slot):
@@ -574,8 +811,10 @@ class CoopEngineCore:
                     return slot
         return None
 
-    def _pick_next_slot(self) -> EngineModelSlot | None:
-        candidates = self._runnable_slots()
+    def _pick_next_slot(
+        self, stalled: set[str] | None = None
+    ) -> EngineModelSlot | None:
+        candidates = self._runnable_slots(stalled=stalled)
         if not candidates:
             return None
         if len(candidates) == 1:
@@ -638,8 +877,9 @@ class CoopEngineCore:
         self._next_slot_index = (idx + 1) % len(self._slot_order)
 
     def _fill_pipeline(self) -> None:
-        while len(self._in_flight) < self._pipeline_depth:
-            slot = self._pick_next_slot()
+        stalled: set[str] = set()
+        while True:
+            slot = self._pick_next_slot(stalled=stalled)
             if slot is None:
                 return
             # On a single serialized stream under gpu_time_drr, do not launch a
@@ -648,21 +888,25 @@ class CoopEngineCore:
             if (
                 self._scheduling_policy == "gpu_time_drr"
                 and not self._worker.spatial_stats.enabled
-                and self._in_flight
+                and self._in_flight_models
             ):
                 cand_mid = slot.spec.model_id
                 cand_score = self._deficit_ms[cand_mid] / slot.spec.gpu_time_weight
                 if cand_score < 0.0 and any(
-                    (self._deficit_ms[mid] / p.slot.spec.gpu_time_weight) > cand_score
-                    and p.slot.scheduler.has_requests()
-                    for mid, p in self._in_flight.items()
+                    (self._deficit_ms[mid] / self.slots[mid].spec.gpu_time_weight)
+                    > cand_score
+                    and self.slots[mid].scheduler.has_requests()
+                    for mid in self._in_flight_models
+                    if mid != cand_mid
                 ):
-                    return
-            self._launch_slot(slot)
+                    stalled.add(cand_mid)
+                    continue
+            if not self._launch_slot(slot):
+                stalled.add(slot.spec.model_id)
 
     def _has_peer_decoding(self, model_id: str) -> bool:
-        for other_id, pending in self._in_flight.items():
-            if other_id != model_id and not pending.is_prefill:
+        for other_id, q in self._slot_queues.items():
+            if other_id != model_id and any(not p.is_prefill for p in q):
                 return True
         for other_id, other_slot in self.slots.items():
             if other_id == model_id:
@@ -696,43 +940,64 @@ class CoopEngineCore:
         finally:
             scheduler.max_num_scheduled_tokens = orig_budget
 
-    def _launch_slot(self, slot: EngineModelSlot) -> None:
+    def _launch_slot(self, slot: EngineModelSlot) -> bool:
         model_id = slot.spec.model_id
         worker_slot = self._worker.slots[model_id]
         scheduler = slot.scheduler
-        pipelined = bool(self._in_flight)
+        other_in_flight = [
+            p for p in self._all_in_flight() if p.model_id != model_id
+        ]
+        pipelined = bool(self._in_flight_models)
         with use_slot_context(slot.spec, worker_slot.lane_id):
-            schedule_start = monotonic()
+            self._flush_pending_aborts(model_id)
+            schedule_start = monotonic() if self._enable_step_telemetry else 0.0
             scheduled = self._schedule_slot(model_id, scheduler)
-            schedule_ms = (monotonic() - schedule_start) * 1_000
             num_decode_reqs, num_prefill_tokens = _count_decode_and_prefill(
                 scheduler, scheduled
             )
             cleaned = scheduled.finished_req_ids
             if scheduled.preempted_req_ids:
                 cleaned = cleaned | scheduled.preempted_req_ids
-            telemetry = StepTelemetry(
-                step_id=self._next_step_id,
-                model_id=model_id,
-                slot_generation=slot.generation,
-                num_scheduled_tokens=scheduled.total_num_scheduled_tokens,
-                num_decode_reqs=num_decode_reqs,
-                num_prefill_tokens=num_prefill_tokens,
-                num_cleaned_requests=len(cleaned),
-                cpu_schedule_ms=schedule_ms,
-                pipelined=pipelined,
+            # Under AsyncScheduler, only skip a 0-token step if it carries no
+            # runner cleanup side effects (finished/preempted, encoder cache
+            # frees, block zeroing, or KV block copies).
+            has_side_effects = bool(
+                cleaned
+                or scheduled.free_encoder_mm_hashes
+                or getattr(scheduled, "new_block_ids_to_zero", None)
+                or getattr(scheduled, "kv_cache_block_copies", None)
             )
+            if (
+                scheduled.total_num_scheduled_tokens == 0
+                and not has_side_effects
+                and self._slot_queues[model_id]
+            ):
+                return False
+            telemetry: StepTelemetry | None = None
+            if self._enable_step_telemetry:
+                schedule_ms = (monotonic() - schedule_start) * 1_000
+                telemetry = StepTelemetry(
+                    step_id=self._next_step_id,
+                    model_id=model_id,
+                    slot_generation=slot.generation,
+                    num_scheduled_tokens=scheduled.total_num_scheduled_tokens,
+                    num_decode_reqs=num_decode_reqs,
+                    num_prefill_tokens=num_prefill_tokens,
+                    num_cleaned_requests=len(cleaned),
+                    cpu_schedule_ms=schedule_ms,
+                    pipelined=pipelined,
+                )
             self._next_step_id += 1
             is_prefill = num_prefill_tokens > 0
             uses_graph = _step_may_replay_graph(scheduler, worker_slot, scheduled)
             wait_for_streams = []
-            if self._in_flight:
+            if other_in_flight:
                 overlapped_any = False
                 allow_all = (
                     self._worker.spatial_stats.configured_mode == "concurrent"
                     and self._worker.spatial_stats.enabled
                 )
-                for other in self._in_flight.values():
+                for other in other_in_flight:
                     # Shared global CUDA/HIP Graph pool forbids concurrent
                     # Graph replays; per_slot isolated pools allow them.
                     graph_conflict = (
@@ -751,7 +1016,10 @@ class CoopEngineCore:
                         overlapped_any = True
                     else:
                         other_stream = self._worker.slots[other.model_id].compute_stream
-                        if other_stream is not None:
+                        if (
+                            other_stream is not None
+                            and other_stream not in wait_for_streams
+                        ):
                             wait_for_streams.append(other_stream)
                 if overlapped_any and not wait_for_streams:
                     self._overlapped_steps += 1
@@ -785,20 +1053,51 @@ class CoopEngineCore:
                 self._deficit_ms[model_id] = 0.0
         launch_order = self._next_launch_order
         self._next_launch_order += 1
-        self._in_flight[model_id] = _PendingSlotStep(
-            model_id,
-            slot,
-            scheduled,
-            raw_output,
-            len(cleaned),
-            launch_order=launch_order,
-            is_prefill=is_prefill,
-            uses_graph=uses_graph,
+        event = (
+            getattr(raw_output, "copy_event", None)
+            if isinstance(raw_output, AsyncModelRunnerOutput)
+            else None
+        )
+        has_waiter = False
+        waiter = self._waiters.get(model_id)
+        if event is not None and waiter is not None:
+            waiter.submit(launch_order, event)
+            has_waiter = True
+        self._slot_queues[model_id].append(
+            _PendingSlotStep(
+                model_id,
+                slot,
+                scheduled,
+                raw_output,
+                len(cleaned),
+                launch_order=launch_order,
+                is_prefill=is_prefill,
+                uses_graph=uses_graph,
+                has_waiter=has_waiter,
+            )
         )
         self._in_flight_models.add(model_id)
+        return True
+
+    def _drain_ready_queue(self) -> None:
+        active_orders = {p.launch_order for p in self._all_in_flight()}
+        while True:
+            try:
+                _, order = self._ready_queue.get_nowait()
+                if order in active_orders:
+                    self._ready_orders.add(order)
+            except Empty:
+                return
 
     def _find_ready(self) -> _PendingSlotStep | None:
-        ready = [p for p in self._in_flight.values() if p.is_ready()]
+        self._drain_ready_queue()
+        # Only inspect per-slot queue heads: strict FIFO within each slot,
+        # out-of-order across slots.
+        ready = [
+            p
+            for p in self._queue_heads()
+            if p.launch_order in self._ready_orders or p.is_ready()
+        ]
         if not ready:
             return None
         return min(ready, key=lambda p: p.launch_order)
@@ -806,9 +1105,21 @@ class CoopEngineCore:
     def _pop_ready_or_wait(self) -> _PendingSlotStep:
         pending = self._find_ready()
         if pending is None:
-            entries = list(self._in_flight.values())
-            if len(entries) == 1 or not self._worker.spatial_stats.enabled:
-                target = min(entries, key=lambda p: p.launch_order)
+            heads = self._queue_heads()
+            if all(p.has_waiter for p in heads):
+                # Event-driven blocking wait: woken by whichever slot's
+                # copy_event.synchronize() finishes first (0% polling CPU).
+                while (pending := self._find_ready()) is None:
+                    _, order = self._ready_queue.get()
+                    if any(p.launch_order == order for p in self._all_in_flight()):
+                        self._ready_orders.add(order)
+            elif len(heads) > 1 and self._worker.spatial_stats.enabled:
+                # Non-blocking multi-stream poll (avoids ROCm blocking sync
+                # lock contention while harvesting whichever stream finishes first).
+                while (pending := self._find_ready()) is None:
+                    sleep(0.00015)
+            else:
+                target = min(heads, key=lambda p: p.launch_order)
                 event = (
                     getattr(target.raw_output, "copy_event", None)
                     if isinstance(target.raw_output, AsyncModelRunnerOutput)
@@ -819,24 +1130,11 @@ class CoopEngineCore:
                     pending = self._find_ready() or target
                 else:
                     pending = target
-            else:
-                has_events = all(
-                    isinstance(p.raw_output, AsyncModelRunnerOutput)
-                    and getattr(p.raw_output, "copy_event", None) is not None
-                    for p in entries
-                )
-                if has_events:
-                    # Poll non-blockingly with a 0.5 ms sleep so whichever
-                    # independent stream finishes first is harvested right away.
-                    while (pending := self._find_ready()) is None:
-                        sleep(0.0005)
-                else:
-                    pending = min(entries, key=lambda p: p.launch_order)
-        oldest_order = min(p.launch_order for p in self._in_flight.values())
+        heads = self._queue_heads()
+        oldest_order = min(p.launch_order for p in heads)
         if pending.launch_order > oldest_order:
             self._out_of_order_completions += 1
-        del self._in_flight[pending.model_id]
-        self._in_flight_models.remove(pending.model_id)
+        self._pop_queue_head(pending)
         return pending
 
     def _finalize_step(
@@ -852,13 +1150,23 @@ class CoopEngineCore:
                 model_output = raw_output
         outputs.extend(self._apply_cancellations(exclude_models=self._in_flight_models))
         with use_slot_context(pending.slot.spec, worker_slot.lane_id):
+            # Apply cancellations targeting this slot immediately before
+            # update_from_output() even under AsyncScheduler(depth=2) where a
+            # subsequent step is already in flight.
+            slot_cancels = self._apply_cancellations(only_model=pending.model_id)
+            if slot_cancels:
+                outputs.extend(slot_cancels)
+                self._maintain_dirty = True
+            self._flush_pending_aborts(pending.model_id)
             updated = scheduler.update_from_output(pending.scheduled, model_output)
             for batch in updated.values():
                 for output in batch.outputs:
                     handle = self._requests.get(output.request_id)
-                    assert handle is not None
+                    if handle is None:
+                        continue
                     if output.finished:
                         self._retire(output.request_id)
+                        self._maintain_dirty = True
                     outputs.append(CoopRequestOutput(handle, output))
         return CoopStepResult(
             pending.model_id,
@@ -893,7 +1201,10 @@ class CoopEngineCore:
             yield result
 
     def _apply_cancellations(
-        self, *, exclude_models: set[str] | None = None
+        self,
+        *,
+        exclude_models: set[str] | None = None,
+        only_model: str | None = None,
     ) -> list[CoopRequestOutput]:
         excluded = exclude_models or set()
         by_model: dict[str, list[str]] = defaultdict(list)
@@ -901,8 +1212,14 @@ class CoopEngineCore:
             deferred: set[str] = set()
             for internal_id in self._pending_cancellations:
                 handle = self._requests.get(internal_id)
-                assert handle is not None
-                if handle.model_id in excluded:
+                if handle is None:
+                    continue
+                if only_model is not None:
+                    if handle.model_id == only_model:
+                        by_model[handle.model_id].append(internal_id)
+                    else:
+                        deferred.add(internal_id)
+                elif handle.model_id in excluded:
                     deferred.add(internal_id)
                 else:
                     by_model[handle.model_id].append(internal_id)
@@ -914,7 +1231,8 @@ class CoopEngineCore:
             )
             for request in finished:
                 handle = self._retire(request.request_id)
-                assert handle is not None
+                if handle is None:
+                    continue
                 output = EngineCoreOutput(
                     request.request_id, [], finish_reason=FinishReason.ABORT
                 )
@@ -952,8 +1270,11 @@ class CoopEngineCore:
     def close(self) -> None:
         """Release all slots and discard their pending requests."""
         self.check_owner_thread()
-        self._in_flight.clear()
+        for q in self._slot_queues.values():
+            q.clear()
         self._in_flight_models.clear()
+        self._pending_aborts.clear()
+        self._ready_orders.clear()
         with self._cancel_lock:
             self._closed = True
             self._pending_cancellations.clear()

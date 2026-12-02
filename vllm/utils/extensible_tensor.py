@@ -44,6 +44,7 @@ class _VirtualBuffer:
         device_index: int,
         export_handle_types: int = 0,
         per_granule: bool = False,
+        min_granularity: int | None = None,
     ) -> None:
         self._driver = get_vmm_driver()
         self._driver.ensure_context(device_index)
@@ -51,7 +52,12 @@ class _VirtualBuffer:
         self.export_handle_types = export_handle_types
         self._per_granule = per_granule
 
-        self.granularity: int = granule_size(device_index)
+        base_granule = granule_size(device_index)
+        self.granularity: int = (
+            _round_up(max(base_granule, min_granularity), base_granule)
+            if min_granularity is not None
+            else base_granule
+        )
         self.reserved_size: int = _round_up(max(max_bytes, 1), self.granularity)
         self.base_ptr: int = self._driver.reserve(self.reserved_size)
 
@@ -307,6 +313,7 @@ class ExtensibleTensor:
         segment_capacities: Sequence[int] | None = None,
         export_handle_types: int = 0,
         shrinkable: bool = False,
+        min_granularity: int | None = None,
     ) -> None:
         if max_num_bytes < 0:
             raise ValueError("max_num_bytes must be non-negative.")
@@ -350,6 +357,7 @@ class ExtensibleTensor:
             self._device_index,
             export_handle_types,
             per_granule=shrinkable,
+            min_granularity=min_granularity,
         )
 
     def full_view(self) -> torch.Tensor:
