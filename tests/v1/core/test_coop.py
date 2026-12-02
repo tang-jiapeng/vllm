@@ -167,7 +167,12 @@ def test_coop_rejects_different_gpu_selections(make_config):
             "enforce_eager requires CUDAGraphMode.NONE",
         ),
         ("model_config", "original_max_model_len", -1, "fixed positive max_model_len"),
-        ("scheduler_config", "async_scheduling", True, "native synchronous scheduler"),
+        (
+            "scheduler_config",
+            "prefill_schedule_interval",
+            2,
+            "native scheduler and prefill interval 1",
+        ),
         ("cache_config", "enable_extensible_kv_cache", True, "VMM KV caches"),
         (
             "cache_config",
@@ -560,4 +565,12 @@ def test_slot_completion_waiter_wakes_out_of_order_and_closes_cleanly():
         wb.close()
         assert not wa._thread.is_alive()
         assert not wb._thread.is_alive()
+
+
+def test_coop_accepts_async_scheduling(make_config):
+    cfg = make_config()
+    cfg.scheduler_config.async_scheduling = True
+    coop = CoopConfig((SlotSpec("a", cfg),), 8 << 30)
+    assert coop.slots[0].vllm_config.scheduler_config.async_scheduling is True
+
 

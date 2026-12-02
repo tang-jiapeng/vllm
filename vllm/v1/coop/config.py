@@ -238,11 +238,10 @@ def _unsupported_configuration(cfg: VllmConfig) -> str | None:
     if model.max_model_len <= 0 or model.original_max_model_len == -1:
         return "Coop requires a fixed positive max_model_len"
     if (
-        scheduler.async_scheduling is not False
-        or scheduler.scheduler_cls is not None
+        scheduler.scheduler_cls is not None
         or scheduler.prefill_schedule_interval != 1
     ):
-        return "Coop requires the native synchronous scheduler and prefill interval 1"
+        return "Coop requires the native scheduler and prefill interval 1"
     if (
         scheduler.max_num_scheduled_tokens is not None
         and scheduler.max_num_scheduled_tokens > scheduler.max_num_batched_tokens

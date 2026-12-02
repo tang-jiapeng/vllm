@@ -19,10 +19,17 @@ from vllm.logger import init_logger
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams
 from vllm.v1.coop.config import CoopConfig
-from vllm.v1.coop.entrypoint import CoopOfflineRunner, CoopOutput, render_slot_chat
+from vllm.v1.coop.engine_core import CoopStepResult
+from vllm.v1.coop.entrypoint import (
+    CoopOfflineRunner,
+    CoopOutput,
+    prepare_slot_request,
+    render_slot_chat,
+)
 from vllm.v1.coop.memory import ElasticStats, MemoryLedgerSnapshot
 from vllm.v1.coop.slot import RequestHandle
 from vllm.v1.coop.telemetry import SpatialStats, StepTelemetry
+from vllm.v1.engine import EngineCoreRequest
 
 logger = init_logger(__name__)
 
@@ -43,10 +50,18 @@ class _StreamState:
 class _AddRequestCmd:
     model_id: str
     request_id: str
-    prompt: str | list[int] | TokensPrompt | TextPrompt | EngineInput
+    prompt: str | list[int] | TokensPrompt | TextPrompt | EngineInput | None
     sampling_params: SamplingParams
     stream: _StreamState
     admit_future: asyncio.Future[RequestHandle]
+    prepared_request: EngineCoreRequest | None = None
+    prompt_text: str | None = None
+
+
+@dataclass
+class _AbortCmd:
+    model_id: str
+    internal_ids: list[str]
 
 
 @dataclass
@@ -54,6 +69,20 @@ class _QueryCmd:
     fn: Callable[[CoopOfflineRunner], Any]
     loop: asyncio.AbstractEventLoop
     future: asyncio.Future[Any]
+
+
+@dataclass
+class _RegisterOutputItem:
+    model_id: str
+    internal_id: str
+    request: EngineCoreRequest
+    prompt_text: str | None
+    stream: _StreamState
+
+
+@dataclass
+class _StepsOutputItem:
+    steps: list[CoopStepResult]
 
 
 class AsyncCoopEngine:
@@ -77,8 +106,13 @@ class AsyncCoopEngine:
         self._accepting = False
         self._active_renders = 0
         self._renderers: dict[str, tuple[Any, Any]] = {}
+        self._input_processors: dict[str, Any] = {}
         self._fallback_render_executor: ThreadPoolExecutor | None = None
-        self._commands: Queue[_AddRequestCmd | _QueryCmd] = Queue()
+        self._commands: Queue[_AddRequestCmd | _AbortCmd | _QueryCmd] = Queue()
+        self._output_queue: Queue[_RegisterOutputItem | _StepsOutputItem | None] = (
+            Queue()
+        )
+        self._output_thread: Thread | None = None
         self._wakeup = Event()
         self._ready = Event()
         self._stop = Event()
@@ -123,7 +157,7 @@ class AsyncCoopEngine:
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
         await self.aclose()
 
-    def _enqueue(self, cmd: _AddRequestCmd | _QueryCmd) -> None:
+    def _enqueue(self, cmd: _AddRequestCmd | _AbortCmd | _QueryCmd) -> None:
         with self._state_lock:
             if not self._accepting:
                 if self._fatal_error is not None:
@@ -133,7 +167,10 @@ class AsyncCoopEngine:
                 if self._stop.is_set():
                     raise RuntimeError("AsyncCoopEngine is closed")
                 raise RuntimeError("AsyncCoopEngine is not started")
-            if self._commands.qsize() >= self._max_pending_commands:
+            if (
+                not isinstance(cmd, _AbortCmd)
+                and self._commands.qsize() >= self._max_pending_commands
+            ):
                 raise CoopQueueFullError("AsyncCoopEngine command queue is full")
             self._commands.put(cmd)
         self._wakeup.set()
@@ -226,6 +263,57 @@ class AsyncCoopEngine:
             fut.cancel()
             raise
 
+    async def _prepare_request_off_owner(
+        self,
+        model_id: str,
+        req_id: str,
+        prompt: str | list[int] | TokensPrompt | TextPrompt | EngineInput,
+        sampling_params: SamplingParams,
+    ) -> tuple[EngineCoreRequest, str | None] | None:
+        with self._state_lock:
+            if not self._accepting:
+                if self._fatal_error is not None:
+                    raise RuntimeError(
+                        "AsyncCoopEngine has failed"
+                    ) from self._fatal_error
+                if self._stop.is_set():
+                    raise RuntimeError("AsyncCoopEngine is closed")
+                raise RuntimeError("AsyncCoopEngine is not started")
+            processor = self._input_processors.get(model_id)
+            if processor is None:
+                return None
+            renderer = processor.renderer
+            self._active_renders += 1
+
+        executor = getattr(renderer, "_executor", None)
+        if executor is None:
+            with self._state_lock:
+                if self._fallback_render_executor is None:
+                    self._fallback_render_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="coop-render"
+                    )
+                executor = self._fallback_render_executor
+
+        try:
+            fut: ConcurrentFuture[tuple[EngineCoreRequest, str | None]] = (
+                executor.submit(
+                    prepare_slot_request,
+                    processor,
+                    req_id,
+                    prompt,
+                    sampling_params,
+                )
+            )
+        except BaseException:
+            self._release_render()
+            raise
+        fut.add_done_callback(lambda _f: self._release_render())
+        try:
+            return await asyncio.wrap_future(fut)
+        except asyncio.CancelledError:
+            fut.cancel()
+            raise
+
     async def generate(
         self,
         model_id: str,
@@ -239,14 +327,19 @@ class AsyncCoopEngine:
         queue: asyncio.Queue[object] = asyncio.Queue()
         admit_future: asyncio.Future[RequestHandle] = loop.create_future()
         req_id = request_id or uuid4().hex
+        prepared = await self._prepare_request_off_owner(
+            model_id, req_id, prompt, sampling_params
+        )
         self._enqueue(
             _AddRequestCmd(
                 model_id=model_id,
                 request_id=req_id,
-                prompt=prompt,
+                prompt=None if prepared is not None else prompt,
                 sampling_params=sampling_params,
                 stream=_StreamState(loop=loop, queue=queue),
                 admit_future=admit_future,
+                prepared_request=prepared[0] if prepared is not None else None,
+                prompt_text=prepared[1] if prepared is not None else None,
             )
         )
         handle: RequestHandle | None = None
@@ -283,6 +376,32 @@ class AsyncCoopEngine:
                     runner.cancel(handle)
                     self._wakeup.set()
 
+    def _output_loop(self, runner: CoopOfflineRunner) -> None:
+        while (item := self._output_queue.get()) is not None:
+            try:
+                if isinstance(item, _RegisterOutputItem):
+                    self._streams[item.internal_id] = item.stream
+                    runner.register_output_request(
+                        item.model_id,
+                        item.internal_id,
+                        item.request,
+                        item.prompt_text,
+                    )
+                else:
+                    for step in item.steps:
+                        outputs, aborts = runner.process_raw_step(
+                            step, final_only=False
+                        )
+                        for model_id, req_ids in aborts:
+                            with suppress(RuntimeError):
+                                self._enqueue(_AbortCmd(model_id, req_ids))
+                        if outputs:
+                            self._dispatch_outputs(outputs)
+            except BaseException as error:
+                logger.exception("AsyncCoopEngine output processor failed")
+                for state in list(self._streams.values()):
+                    state.loop.call_soon_threadsafe(state.queue.put_nowait, error)
+
     def _owner_loop(self) -> None:
         runner: CoopOfflineRunner | None = None
         owned_renderers: list[Any] = []
@@ -295,8 +414,19 @@ class AsyncCoopEngine:
                 mid: (slot.input_processor.renderer, slot.input_processor.model_config)
                 for mid, slot in runner._slots.items()
             }
+            input_processors = {
+                mid: slot.input_processor for mid, slot in runner._slots.items()
+            }
+            self._output_thread = Thread(
+                target=self._output_loop,
+                args=(runner,),
+                name="coop-output-detok",
+                daemon=True,
+            )
+            self._output_thread.start()
             with self._state_lock:
                 self._renderers = renderers
+                self._input_processors = input_processors
                 self._accepting = True
         except BaseException as error:
             self._init_error = error
@@ -309,9 +439,9 @@ class AsyncCoopEngine:
                 self._wakeup.clear()
                 self._drain_commands(runner)
                 if runner.has_unfinished_requests():
-                    outputs = runner.poll_steps()
-                    if outputs:
-                        self._dispatch_outputs(outputs)
+                    raw_steps = runner.poll_raw_steps()
+                    if raw_steps:
+                        self._output_queue.put(_StepsOutputItem(raw_steps))
                     elif not self._stop.is_set() and self._commands.empty():
                         # Woken immediately by per-slot copy_event waiters or new
                         # commands; fall back to 0.5ms only for mock outputs
@@ -337,8 +467,13 @@ class AsyncCoopEngine:
                 while self._active_renders > 0:
                     self._render_cond.wait()
                 self._renderers.clear()
+                self._input_processors.clear()
                 fallback_exec = self._fallback_render_executor
                 self._fallback_render_executor = None
+            if self._output_thread is not None:
+                self._output_queue.put(None)
+                self._output_thread.join(timeout=10.0)
+                self._output_thread = None
             if fallback_exec is not None:
                 fallback_exec.shutdown(wait=True)
             self._fail_pending(RuntimeError("AsyncCoopEngine closed"))
@@ -359,20 +494,44 @@ class AsyncCoopEngine:
                 cmd = self._commands.get_nowait()
             except Empty:
                 return
-            if isinstance(cmd, _AddRequestCmd):
+            if isinstance(cmd, _AbortCmd):
+                with suppress(Exception):
+                    runner.abort_requests(cmd.model_id, cmd.internal_ids)
+            elif isinstance(cmd, _AddRequestCmd):
                 try:
-                    handle = runner.add_request(
+                    if cmd.prepared_request is not None:
+                        req = cmd.prepared_request
+                        prompt_text = cmd.prompt_text
+                    else:
+                        assert cmd.prompt is not None
+                        req, prompt_text = prepare_slot_request(
+                            runner._slots[cmd.model_id].input_processor,
+                            cmd.request_id,
+                            cmd.prompt,
+                            cmd.sampling_params,
+                        )
+                    handle = runner.add_prepared_request(
                         cmd.model_id,
-                        cmd.request_id,
-                        cmd.prompt,
-                        cmd.sampling_params,
+                        req,
+                        prompt_text,
+                        register_output=False,
                     )
                 except BaseException as error:
                     cmd.stream.loop.call_soon_threadsafe(
                         _set_future_exception, cmd.admit_future, error
                     )
                 else:
-                    self._streams[handle.internal_request_id] = cmd.stream
+                    # Enqueue output registration BEFORE any GPU step for this
+                    # request can emit raw outputs (strict FIFO on _output_queue).
+                    self._output_queue.put(
+                        _RegisterOutputItem(
+                            model_id=cmd.model_id,
+                            internal_id=handle.internal_request_id,
+                            request=req,
+                            prompt_text=prompt_text,
+                            stream=cmd.stream,
+                        )
+                    )
                     cmd.stream.loop.call_soon_threadsafe(
                         _resolve_admit,
                         cmd.admit_future,
@@ -410,6 +569,8 @@ class AsyncCoopEngine:
                 cmd = self._commands.get_nowait()
             except Empty:
                 break
+            if isinstance(cmd, _AbortCmd):
+                continue
             if isinstance(cmd, _AddRequestCmd):
                 cmd.stream.loop.call_soon_threadsafe(
                     _set_future_exception, cmd.admit_future, error

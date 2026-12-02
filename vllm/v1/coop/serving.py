@@ -130,7 +130,7 @@ def load_coop_config(path: str | Path) -> CoopConfig:
         engine_kwargs.setdefault("enable_chunked_prefill", True)
         engine_kwargs.setdefault("enable_prefix_caching", False)
         engine_kwargs.setdefault("enable_extensible_kv_cache", False)
-        engine_kwargs.setdefault("async_scheduling", False)
+        engine_kwargs.setdefault("async_scheduling", True)
         engine_kwargs.setdefault("max_num_seqs", 4)
         engine_kwargs.setdefault("stream_interval", 1)
 
